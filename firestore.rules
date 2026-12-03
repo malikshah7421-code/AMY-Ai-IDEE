@@ -1,0 +1,154 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return request.auth.uid == userId;
+    }
+
+    function isValidChatMessage(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.role is string && data.role in ['USER', 'ASSISTANT'] &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 20000 &&
+             data.actionLabel is string && data.actionLabel.size() <= 160 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMemoryItem(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.tab is string && data.tab in ['FACT', 'NOTE', 'TASK'] &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 40 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.content is string && data.content.size() <= 4000 &&
+             data.pinned is bool &&
+             data.completed is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidVoiceRoutine(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.triggerPhrase is string && data.triggerPhrase.size() >= 1 && data.triggerPhrase.size() <= 120 &&
+             data.stepsSummary is string && data.stepsSummary.size() >= 1 && data.stepsSummary.size() <= 500 &&
+             data.commandType is string && data.commandType in [
+               'MORNING_ROUTINE', 'DRIVING_MODE', 'OPEN_APP', 'SYSTEM_PANEL', 'WEB_SEARCH', 'AI_PROMPT', 'CUSTOM'
+             ] &&
+             data.targetValue is string && data.targetValue.size() <= 300 &&
+             data.enabled is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/messages/{messageId} {
+      allow get: if isSignedIn() && isOwner(userId) && isValidId(messageId);
+      allow list: if isSignedIn() && isOwner(userId);
+
+      allow create: if isSignedIn() &&
+                       isOwner(userId) &&
+                       isValidId(messageId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().userId == userId &&
+                       incoming().keys().hasAll(['userId', 'role', 'text', 'actionLabel', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'role', 'text', 'actionLabel', 'createdAt', 'updatedAt']) &&
+                       isValidChatMessage(incoming());
+
+      allow update: if isSignedIn() &&
+                       isOwner(userId) &&
+                       isValidId(messageId) &&
+                       isValidChatMessage(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().role == existing().role &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['text', 'actionLabel', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isOwner(userId) && isValidId(messageId);
+    }
+
+    match /users/{userId}/memories/{memoryId} {
+      allow get: if isSignedIn() && isOwner(userId) && isValidId(memoryId);
+      allow list: if isSignedIn() && isOwner(userId);
+
+      allow create: if isSignedIn() &&
+                       isOwner(userId) &&
+                       isValidId(memoryId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().userId == userId &&
+                       incoming().keys().hasAll([
+                         'userId', 'tab', 'category', 'title', 'content',
+                         'pinned', 'completed', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'tab', 'category', 'title', 'content',
+                         'pinned', 'completed', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidMemoryItem(incoming());
+
+      allow update: if isSignedIn() &&
+                       isOwner(userId) &&
+                       isValidId(memoryId) &&
+                       isValidMemoryItem(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'tab', 'category', 'title', 'content', 'pinned', 'completed', 'updatedAt'
+                       ]);
+
+      allow delete: if isSignedIn() && isOwner(userId) && isValidId(memoryId);
+    }
+
+    match /users/{userId}/routines/{routineId} {
+      allow get: if isSignedIn() && isOwner(userId) && isValidId(routineId);
+      allow list: if isSignedIn() && isOwner(userId);
+
+      allow create: if isSignedIn() &&
+                       isOwner(userId) &&
+                       isValidId(routineId) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().userId == userId &&
+                       incoming().keys().hasAll([
+                         'userId', 'name', 'triggerPhrase', 'stepsSummary',
+                         'commandType', 'targetValue', 'enabled', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'name', 'triggerPhrase', 'stepsSummary',
+                         'commandType', 'targetValue', 'enabled', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidVoiceRoutine(incoming());
+
+      allow update: if isSignedIn() &&
+                       isOwner(userId) &&
+                       isValidId(routineId) &&
+                       isValidVoiceRoutine(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name', 'triggerPhrase', 'stepsSummary', 'commandType', 'targetValue', 'enabled', 'updatedAt'
+                       ]);
+
+      allow delete: if isSignedIn() && isOwner(userId) && isValidId(routineId);
+    }
+  }
+}

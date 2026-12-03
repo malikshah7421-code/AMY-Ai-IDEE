@@ -1,0 +1,6 @@
+{
+  "name": "AMY AI",
+  "description": "Personal Android AI agent featuring ElevenLabs neural voice, universal cross-app automation, continuous background voice conversation, device control, and in-app APK updates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

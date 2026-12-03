@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">AMY AI</string>
+    <string name="tagline_subtitle">Personal Android AI Agent</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_scan">Scan</string>
+    <string name="nav_memories">Memories</string>
+    <string name="nav_chat">Chat</string>
+    <string name="nav_routines">Routines</string>
+    <string name="nav_settings">Settings</string>
+    <string name="tile_label">Ask AMY AI</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="sign_out">Sign out</string>
+    <string name="auth_welcome_title">AMY AI Agent</string>
+    <string name="auth_welcome_body">Your personal Android AI agent powered by ElevenLabs voice. Speak naturally in Urdu, Roman Urdu, Hindi, or English to control apps, automate multi-step tasks, and run device actions hands-free.</string>
+    <string name="fg_channel_name">AMY AI Background Agent</string>
+    <string name="fg_channel_desc">Keeps AMY AI continuous voice, wake word, and app automation active in the background</string>
+    <string name="fg_notification_title">AMY AI is active</string>
+    <string name="fg_notification_text">Listening &amp; ready for background tasks</string>
+    <string name="fg_action_listen">Talk / Listen</string>
+    <string name="fg_action_pause">Pause Mic</string>
+    <string name="fg_action_open">Open AMY AI</string>
+    <string name="fg_action_stop">Stop</string>
+    <string name="ask_anything_hint">Ask AMY anything...</string>
+    <string name="voice_listening">Listening…</string>
+    <string name="voice_speaking">Speaking…</string>
+    <string name="voice_ready">Ready for your command</string>
+    <string name="accessibility_service_description">Allows AMY AI to read visible screen elements, tap buttons, type messages, scroll, copy/paste, and execute multi-step tasks across your apps when requested.</string>
+    <string name="notification_listener_label">AMY AI Notification Reader</string>
+</resources>

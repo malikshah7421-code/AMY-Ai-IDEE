@@ -1,0 +1,20 @@
+{
+  "version": 3,
+  "releaseNotes": "Pack v3 Synced: Gemini 3.5 Flash-Lite AI engine, pure Pakistani Urdu Hey-Google voice & compound device commands.",
+  "routines": [
+    {
+      "name": "Urdu Daily News & Weather",
+      "triggerPhrase": "Aaj ki khabrein sunao",
+      "stepsSummary": "Instant Urdu briefing on weather, top focus & daily schedule",
+      "commandType": "AI_PROMPT",
+      "targetValue": "Mujhe aaj ka mukhtasar Urdu briefing aur focus plan batayein."
+    },
+    {
+      "name": "Evening Dua & Relax",
+      "triggerPhrase": "Shaam ki dua",
+      "stepsSummary": "Switch to peaceful Islamic & calm evening guidance",
+      "commandType": "AI_PROMPT",
+      "targetValue": "Shaam ke liye ek khoobsurat dua aur sukoon bhari baat batayein."
+    }
+  ]
+}

@@ -1,0 +1,181 @@
+{
+  "entities": {
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "A single conversational turn in AM AI chat history (user command/query or AI assistant reply).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID from Firebase Auth."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["USER", "ASSISTANT"],
+          "description": "Author role for the message."
+        },
+        "text": {
+          "type": "string",
+          "description": "Message body text in English, Urdu, or Hindi."
+        },
+        "actionLabel": {
+          "type": "string",
+          "description": "Optional summary of any device action executed alongside the reply."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation and updates."
+        }
+      },
+      "required": ["userId", "role", "text", "actionLabel", "createdAt", "updatedAt"]
+    },
+    "MemoryItem": {
+      "title": "MemoryItem",
+      "description": "A saved personal fact, note/journal entry, or task synced with AM AI voice & text commands.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID from Firebase Auth."
+        },
+        "tab": {
+          "type": "string",
+          "enum": ["FACT", "NOTE", "TASK"],
+          "description": "Memories workspace tab classification."
+        },
+        "category": {
+          "type": "string",
+          "description": "Category tag such as Personal, Preferences, Work, Journal, or General."
+        },
+        "title": {
+          "type": "string",
+          "description": "Short summary or title of the fact, note, or task."
+        },
+        "content": {
+          "type": "string",
+          "description": "Detailed body or context."
+        },
+        "pinned": {
+          "type": "boolean",
+          "description": "Whether the item is pinned to the top."
+        },
+        "completed": {
+          "type": "boolean",
+          "description": "Completion flag for tasks."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation and updates."
+        }
+      },
+      "required": [
+        "userId",
+        "tab",
+        "category",
+        "title",
+        "content",
+        "pinned",
+        "completed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VoiceRoutine": {
+      "title": "VoiceRoutine",
+      "description": "Pre-built or custom voice automation shortcut in AM AI.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID from Firebase Auth."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the routine (e.g., Morning Routine)."
+        },
+        "triggerPhrase": {
+          "type": "string",
+          "description": "Voice trigger phrase that invokes this routine."
+        },
+        "stepsSummary": {
+          "type": "string",
+          "description": "Human-readable description of what the routine executes."
+        },
+        "commandType": {
+          "type": "string",
+          "enum": [
+            "MORNING_ROUTINE",
+            "DRIVING_MODE",
+            "OPEN_APP",
+            "SYSTEM_PANEL",
+            "WEB_SEARCH",
+            "AI_PROMPT",
+            "CUSTOM"
+          ],
+          "description": "Action template executed when the routine runs."
+        },
+        "targetValue": {
+          "type": "string",
+          "description": "Package name, query, or prompt payload for the routine."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether the routine trigger is active."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation and updates."
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "triggerPhrase",
+        "stepsSummary",
+        "commandType",
+        "targetValue",
+        "enabled",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/ChatMessage"
+      },
+      "description": "User-scoped AM AI chat history messages."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": {
+        "$ref": "#/entities/MemoryItem"
+      },
+      "description": "User-scoped AM AI personal facts, notes, journal entries, and tasks."
+    },
+    "/users/{userId}/routines/{routineId}": {
+      "schema": {
+        "$ref": "#/entities/VoiceRoutine"
+      },
+      "description": "User-scoped AM AI automation routines and custom voice shortcuts."
+    }
+  }
+}
