@@ -177,17 +177,15 @@ jobs:
           RELEASE_TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           RELEASE_TITLE="Debug APK Build #${GITHUB_RUN_NUMBER}"
           APK_SHA256="$(sha256sum "$ASSET_PATH" | awk '{print $1}')"
-          RELEASE_NOTES="$(cat <<EOF
-Automatically generated debug APK built by GitHub Actions.
-
-- GitHub Actions Run Number: ${GITHUB_RUN_NUMBER}
-- GitHub Actions Run Attempt: ${GITHUB_RUN_ATTEMPT}
-- Source Commit SHA: ${GITHUB_SHA}
-- APK SHA-256: ${APK_SHA256}
-- Purpose: Intended for testing only (not a Play Store production release)
-- Signing: Signed only with a temporary debug keystore
-EOF
-          )"
+          RELEASE_NOTES="$(printf '%s\n' \
+            "Automatically generated debug APK built by GitHub Actions." \
+            "" \
+            "- GitHub Actions Run Number: ${GITHUB_RUN_NUMBER}" \
+            "- GitHub Actions Run Attempt: ${GITHUB_RUN_ATTEMPT}" \
+            "- Source Commit SHA: ${GITHUB_SHA}" \
+            "- APK SHA-256: ${APK_SHA256}" \
+            "- Purpose: Intended for testing only (not a Play Store production release)" \
+            "- Signing: Signed only with a temporary debug keystore")"
           gh release create "$RELEASE_TAG" "$ASSET_PATH" \
             --title "$RELEASE_TITLE" \
             --notes "$RELEASE_NOTES" \
