@@ -155,9 +155,9 @@ fun OnboardingScreen(
   fun guideSpeechForStep(currentStep: Int): String =
     when (currentStep) {
       1 ->
-        "السلام علیکم مسٹر اے ایم، خوش آمدید! اوپر اپنا نام دیکھیں یا تبدیل کریں اور نیچے اسسٹنٹ کا نام ایمی رکھیں یا بدل دیں۔ اس کے بعد آگے بڑھیں۔"
+        "السلام علیکم! ایمی اے آئی میں خوش آمدید۔ اوپر اپنا نام لکھیں اور نیچے اپنے اے آئی کو جو نام دینا چاہتے ہیں وہ لکھیں، پھر سیو اینڈ کنٹینیو پر کلک کریں۔"
       2 ->
-        "اب اپنی گوگل اے آئی اسٹوڈیو یا اوپن اے آئی کی لگائیں، اور اگر الیون لیبز کی پہلے سے کنفیگر نہیں تو یہاں پیسٹ کر دیں۔"
+        "اب اپنی گوگل اے آئی اسٹوڈیو یا اوپن اے آئی کی لگائیں تاکہ میں آپ کے ہر سوال اور کام میں مدد کر سکوں۔"
       3 ->
         "اب مجھے فون استعمال کرنے کی اجازت دیں۔ مائیکروفون، نوٹیفکیشن، کیمرہ، کالز اور پیغامات کی اجازت کے لیے نیچے الاؤ آل کا بٹن دبائیں۔"
       else ->
@@ -381,12 +381,12 @@ fun OnboardingScreen(
 
         2 -> {
           Text(
-            text = "Add your API keys",
+            text = "Add your AI Brain key",
             style = MaterialTheme.typography.headlineMedium,
             color = Color.White,
           )
           Text(
-            text = "Connect your Google AI Studio (Gemini) or OpenAI API key, and verify your ElevenLabs voice key.",
+            text = "Connect your Google AI Studio (Gemini) or OpenAI API key. AMY's loud, natural default voice is ready automatically.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -504,91 +504,22 @@ fun OnboardingScreen(
           }
 
           Surface(
-            shape = RoundedCornerShape(18.dp),
+            shape = RoundedCornerShape(16.dp),
             color = ObsidianSurface,
-            border = BorderStroke(1.dp, if (elevenLabsAlreadyConfigured) EmeraldAccent.copy(alpha = 0.5f) else AmberTrial.copy(alpha = 0.6f)),
+            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.5f)),
             modifier = Modifier.fillMaxWidth(),
           ) {
-            Column(
-              modifier = Modifier.padding(16.dp),
-              verticalArrangement = Arrangement.spacedBy(8.dp),
+            Row(
+              modifier = Modifier.padding(14.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-              Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                  Icons.Filled.GraphicEq,
-                  contentDescription = null,
-                  tint = if (elevenLabsAlreadyConfigured) EmeraldAccent else AmberTrial,
-                  modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                  text = "ELEVENLABS VOICE (${CloudVoiceService.DEFAULT_ELEVENLABS_VOICE_ID})",
-                  style = MaterialTheme.typography.labelSmall,
-                  color = if (elevenLabsAlreadyConfigured) EmeraldAccent else AmberTrial,
-                  fontWeight = FontWeight.Bold,
-                )
-              }
+              Icon(Icons.Filled.GraphicEq, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(20.dp))
               Text(
-                text =
-                  if (elevenLabsAlreadyConfigured) {
-                    "ElevenLabs voice key is configured for Voice ID ${CloudVoiceService.DEFAULT_ELEVENLABS_VOICE_ID}. Enter a new key below only if you want to replace it."
-                  } else {
-                    "ElevenLabs API key was not injected from build Secrets yet. Paste your ElevenLabs API key below to activate AMY's primary voice."
-                  },
+                text = "High-Volume Natural Voice is active by default (offline-ready). You can optionally add a custom ElevenLabs, OpenAI, or Google Cloud voice anytime in Settings.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
-              Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-              ) {
-                OutlinedTextField(
-                  value = elevenLabsKeyInput,
-                  onValueChange = {
-                    elevenLabsKeyInput = it
-                    elevenLabsStatus = null
-                  },
-                  placeholder = {
-                    Text(
-                      if (elevenLabsAlreadyConfigured) "Configured securely (optional override)"
-                      else "Paste ElevenLabs key (sk_...)",
-                    )
-                  },
-                  singleLine = true,
-                  visualTransformation = PasswordVisualTransformation(),
-                  shape = RoundedCornerShape(14.dp),
-                  colors =
-                    OutlinedTextFieldDefaults.colors(
-                      focusedBorderColor = NeonCyan,
-                      unfocusedBorderColor = ObsidianOutline,
-                      focusedTextColor = Color.White,
-                      unfocusedTextColor = Color.White,
-                    ),
-                  modifier = Modifier.weight(1f).testTag("onboarding_elevenlabs_key_input"),
-                )
-                OutlinedButton(
-                  onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-                    if (pasted.isNotEmpty()) {
-                      elevenLabsKeyInput = pasted
-                      elevenLabsStatus = "Pasted ElevenLabs key."
-                      elevenLabsIsError = false
-                    }
-                  },
-                  shape = RoundedCornerShape(14.dp),
-                  border = BorderStroke(1.dp, ObsidianOutline),
-                ) {
-                  Icon(Icons.Filled.ContentPaste, contentDescription = "Paste ElevenLabs key", tint = SkyCyan, modifier = Modifier.size(18.dp))
-                }
-              }
-              if (!elevenLabsStatus.isNullOrBlank()) {
-                Text(
-                  text = elevenLabsStatus.orEmpty(),
-                  style = MaterialTheme.typography.bodySmall,
-                  color = if (elevenLabsIsError) CrimsonAlert else EmeraldAccent,
-                )
-              }
             }
           }
         }
@@ -636,7 +567,7 @@ fun OnboardingScreen(
           PermissionRowCard(
             icon = Icons.Filled.Call,
             title = "Phone calls",
-            subtitle = "So it can place a call for you (always confirms first).",
+            subtitle = "So it can place calls directly for you when asked.",
             granted = permissions.phoneCallsGranted,
             onClick = { singlePermLauncher.launch(Manifest.permission.CALL_PHONE) },
             testTag = "perm_calls_card",
@@ -652,7 +583,7 @@ fun OnboardingScreen(
           PermissionRowCard(
             icon = Icons.Filled.Sms,
             title = "SMS",
-            subtitle = "So it can announce and send text messages after your confirmation.",
+            subtitle = "So it can read and send text messages directly when asked.",
             granted = permissions.smsGranted,
             onClick = {
               multiPermLauncher.launch(
@@ -828,7 +759,6 @@ fun OnboardingScreen(
           }
           2 -> {
             val trimmed = apiKeyInput.trim()
-            val cleanVoice = elevenLabsKeyInput.trim()
             if (trimmed.isEmpty()) {
               apiKeyStatus = "Please get a free API key and paste it above to continue."
               apiKeyIsError = true
@@ -837,32 +767,17 @@ fun OnboardingScreen(
               }
             } else {
               apiKeyBusy = true
-              apiKeyStatus = "Verifying API keys…"
+              apiKeyStatus = "Verifying API key…"
               apiKeyIsError = false
               onVerifyAndSaveApiKey(trimmed) { ok, msg ->
-                if (!ok) {
-                  apiKeyBusy = false
-                  apiKeyStatus = msg ?: "Invalid API key"
-                  apiKeyIsError = true
-                } else if (cleanVoice.isNotBlank()) {
-                  onSaveElevenLabsSettings(cleanVoice, false, "") { vOk, vMsg ->
-                    apiKeyBusy = false
-                    if (vOk) {
-                      apiKeyStatus = msg
-                      apiKeyIsError = false
-                      elevenLabsStatus = vMsg
-                      elevenLabsIsError = false
-                      step = 3
-                    } else {
-                      elevenLabsStatus = vMsg
-                      elevenLabsIsError = true
-                    }
-                  }
-                } else {
-                  apiKeyBusy = false
+                apiKeyBusy = false
+                if (ok) {
                   apiKeyStatus = msg
                   apiKeyIsError = false
                   step = 3
+                } else {
+                  apiKeyStatus = msg ?: "Invalid API key"
+                  apiKeyIsError = true
                 }
               }
             }

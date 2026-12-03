@@ -215,6 +215,7 @@ class DeviceCommandExecutor(private val context: Context) {
 
     val fallbackPackages =
       when {
+        cleanQuery.contains("play store") || cleanQuery.contains("playstore") -> listOf("com.android.vending")
         cleanQuery.contains("whatsapp") -> listOf("com.whatsapp", "com.whatsapp.w4b")
         cleanQuery.contains("youtube") -> listOf("com.google.android.youtube")
         cleanQuery.contains("chrome") -> listOf("com.android.chrome")
@@ -223,6 +224,8 @@ class DeviceCommandExecutor(private val context: Context) {
         cleanQuery.contains("telegram") -> listOf("org.telegram.messenger", "org.telegram.messenger.web")
         cleanQuery.contains("facebook") -> listOf("com.facebook.katana", "com.facebook.lite")
         cleanQuery.contains("maps") -> listOf("com.google.android.apps.maps")
+        cleanQuery.contains("gmail") -> listOf("com.google.android.gm")
+        cleanQuery.contains("settings") -> listOf("com.android.settings")
         else -> emptyList()
       }
     for (pkg in fallbackPackages) {
@@ -255,6 +258,10 @@ class DeviceCommandExecutor(private val context: Context) {
         "وتس ایپ" to "whatsapp",
         "what's app" to "whatsapp",
         "whats app" to "whatsapp",
+        "پلے اسٹور" to "play store",
+        "پلے سٹور" to "play store",
+        "playstore" to "play store",
+        "google play" to "play store",
         "یوٹیوب" to "youtube",
         "گوگل" to "google",
         "کروم" to "chrome",

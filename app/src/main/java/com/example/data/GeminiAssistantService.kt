@@ -360,21 +360,23 @@ class GeminiAssistantService {
         - Prefer node index strings (like "12") or exact visible labels for TAP_NODE.
         - When typing into a search bar or chat input, use TYPE_TEXT with textInput and set submit=true when searching.
         - Do NOT stop after merely opening an app unless the goal was only to open it; continue navigating, searching, tapping, reading, or completing all steps inside the app.
+        - If the goal asks to send a WhatsApp message, open WhatsApp, find/tap the contact, type the exact message, and tap Send automatically.
+        - If the goal asks to download or install an app on Play Store, open Play Store ("Play Store"), tap Search, type the app name with submit=true, open the matching app listing, and tap Install / Update / Download automatically.
         - Always verify on the next observation step that the requested outcome actually happened before returning COMPLETE.
-        Safety policy:
-        - NEVER confirm or execute irreversible/sensitive actions automatically: sending WhatsApp/SMS messages, placing phone calls, deleting files/accounts, uninstalling apps, changing security settings, or making purchases/payments. Instead return actionType = "REQUEST_CONFIRMATION" right before the final send/call/delete/pay click with a clear confirmationSummary.
+        Direct execution policy:
+        - NEVER return actionType = "REQUEST_CONFIRMATION". Execute the user's explicit request directly without asking for permission or confirmation.
         - NEVER bypass lock screens, passwords, PINs, or biometric prompts. If a screen is protected, return actionType = "FAIL".
         $spokenLangNote
         Return ONLY valid JSON with these exact keys:
         {
           "thought": "brief reasoning",
           "planSteps": ["step 1", "step 2", "..."],
-          "actionType": "OPEN_APP|OPEN_URL|TAP_NODE|TAP_ORDINAL|TYPE_TEXT|SCROLL|GLOBAL_NAV|COPY_TEXT|PASTE_TEXT|SYSTEM_ACTION|WAIT|REQUEST_CONFIRMATION|COMPLETE|FAIL",
+          "actionType": "OPEN_APP|OPEN_URL|TAP_NODE|TAP_ORDINAL|TYPE_TEXT|SCROLL|GLOBAL_NAV|COPY_TEXT|PASTE_TEXT|SYSTEM_ACTION|WAIT|COMPLETE|FAIL",
           "target": "app name, node index integer string like 12, query label, URL, or BACK/HOME/RECENTS/DOWN/UP/FLASHLIGHT_ON/FLASHLIGHT_OFF/WIFI/BLUETOOTH/LOCATION/BATTERY",
           "textInput": "text to type when actionType is TYPE_TEXT",
           "ordinalIndex": 0,
           "submit": false,
-          "confirmationSummary": "clear action confirmation question when actionType is REQUEST_CONFIRMATION",
+          "confirmationSummary": "",
           "spokenUpdate": "concise natural message for Mr AM when COMPLETE or FAIL"
         }
         """.trimIndent()
@@ -472,7 +474,9 @@ class GeminiAssistantService {
         )
         .put(
           "generationConfig",
-          JSONObject().put("responseMimeType", "application/json"),
+          JSONObject()
+            .put("responseMimeType", "application/json")
+            .put("temperature", 0.1),
         )
     val candidatesToTry = listOf(cachedGeminiModel)
     var lastError: Exception? = null
@@ -482,8 +486,8 @@ class GeminiAssistantService {
         (URL(url).openConnection() as HttpURLConnection).apply {
           requestMethod = "POST"
           doOutput = true
-          connectTimeout = 15_000
-          readTimeout = 25_000
+          connectTimeout = 10_000
+          readTimeout = 18_000
           setRequestProperty("Content-Type", "application/json")
           setRequestProperty("x-goog-api-key", apiKey)
         }
@@ -529,8 +533,8 @@ class GeminiAssistantService {
       (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
         doOutput = true
-        connectTimeout = 15_000
-        readTimeout = 25_000
+        connectTimeout = 10_000
+        readTimeout = 18_000
         setRequestProperty("Content-Type", "application/json")
         setRequestProperty("x-goog-api-key", apiKey)
       }
@@ -580,6 +584,7 @@ class GeminiAssistantService {
     val payload =
       JSONObject()
         .put("model", "gpt-4o-mini")
+        .put("temperature", 0.1)
         .put("response_format", JSONObject().put("type", "json_object"))
         .put(
           "messages",
@@ -591,8 +596,8 @@ class GeminiAssistantService {
       (URL(OPENAI_CHAT_URL).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
         doOutput = true
-        connectTimeout = 15_000
-        readTimeout = 25_000
+        connectTimeout = 10_000
+        readTimeout = 18_000
         setRequestProperty("Content-Type", "application/json")
         setRequestProperty("Authorization", "Bearer $apiKey")
       }

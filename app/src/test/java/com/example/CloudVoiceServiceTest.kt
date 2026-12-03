@@ -26,12 +26,11 @@ class CloudVoiceServiceTest {
   }
 
   @Test
-  fun `default voice engine status uses ElevenLabs primary voice without silent fallback`() {
+  fun `default voice engine status uses high-volume realistic local default voice`() {
     val status = VoiceEngineStatus()
-    assertEquals(ActiveVoiceEngineMode.ELEVENLABS_PRIMARY, status.mode)
-    assertEquals(VoiceProvider.ELEVENLABS, status.configuredProvider)
-    assertEquals(CloudVoiceService.DEFAULT_ELEVENLABS_VOICE_ID, status.activeVoiceId)
-    assertEquals("Rcmg1zp5qDXiFDjD2zzR", status.activeVoiceId)
+    assertEquals(ActiveVoiceEngineMode.LOCAL_DEFAULT, status.mode)
+    assertEquals(VoiceProvider.LOCAL_DEFAULT, status.configuredProvider)
+    assertEquals("Natural High-Volume Default", status.activeVoiceId)
     assertFalse(status.fallbackActive)
     assertFalse(status.userApprovedDeviceFallback)
     assertNull(status.fallbackReason)

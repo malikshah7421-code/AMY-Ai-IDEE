@@ -248,9 +248,10 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       refreshDeviceStatus()
     }
 
-    voiceController.setOnVoiceUnavailableListener { reason, _ ->
-      _voiceFallbackPrompt.value = reason
-      _statusBanner.value = reason
+    voiceController.setOnVoiceUnavailableListener { reason, keyMissingOrAuthError ->
+      if (keyMissingOrAuthError) {
+        _statusBanner.value = reason
+      }
     }
 
     viewModelScope.launch {
@@ -387,9 +388,21 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun approveTemporaryDeviceVoice() {
-    _voiceFallbackPrompt.value = null
-    voiceController.approveTemporaryDeviceFallback(approved = true, speakPendingText = true)
-    _statusBanner.value = "Temporary device voice enabled until ElevenLabs is restored."
+    revertToDefaultVoice()
+  }
+
+  fun revertToDefaultVoice() {
+    viewModelScope.launch {
+      prefsRepository.revertToLocalVoice()
+      voiceController.updateCustomVoiceConfig(
+        provider = VoiceProvider.LOCAL_DEFAULT,
+        apiKey = "",
+        customVoiceId = "",
+        useCustomVoiceId = false,
+      )
+      _voiceFallbackPrompt.value = null
+      _statusBanner.value = "Switched to Default Realistic Voice."
+    }
   }
 
   fun dismissVoiceFallbackPrompt() {
@@ -400,11 +413,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     _voiceFallbackPrompt.value = null
     val ok = voiceController.retryPrimaryVoice()
     if (!ok) {
-      _voiceFallbackPrompt.value =
+      _statusBanner.value =
         voiceEngineStatus.value.fallbackReason
-          ?: "ElevenLabs voice is unavailable right now. Check your key or internet connection."
+          ?: "Custom cloud voice unavailable right now — using Default Realistic Voice."
     } else {
-      _statusBanner.value = "ElevenLabs voice restored."
+      _statusBanner.value = "Custom cloud voice restored."
     }
   }
 
@@ -756,51 +769,16 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         noteList.add(result.second)
       } else {
         val parsedActions = DeviceCommandParser.parseAll(input)
-
-        // Check safety gate on parsed sensitive actions before executing
-        val sensitiveParsed = parsedActions.firstNotNullOfOrNull { DeviceCommandParser.requiresSafetyConfirmation(it) }
-        val sensitiveIntent = sensitiveParsed ?: DeviceCommandParser.detectSensitiveActionIntent(input)
-        val gatingAction =
-          parsedActions.firstOrNull { DeviceCommandParser.requiresSafetyConfirmation(it) != null }
-
-        if (sensitiveParsed != null && gatingAction != null) {
-          agentTaskEngine.requestDirectActionConfirmation(gatingAction, sensitiveParsed, input)
-          repository.addMessage(role = MessageRole.USER, text = input, actionLabel = "")
-          repository.addMessage(
-            role = MessageRole.ASSISTANT,
-            text = sensitiveParsed.spokenPrompt,
-            actionLabel = "Awaiting Confirmation",
-          )
-          _statusBanner.value = sensitiveParsed.actionTitle
-          _streamingReply.value = null
-          _isGenerating.value = false
-          voiceController.speak(
-            text = sensitiveParsed.spokenPrompt,
-            language = prefs.voiceLanguage,
-            speed = prefs.ttsSpeed,
-            pitch = prefs.ttsPitch,
-            voiceStyle = prefs.ttsVoiceStyle,
-            muted = prefs.ttsMuted,
-            onDone = {
-              if ((fromVoice || handsFreeSessionActive) && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
-                startVoiceCapture()
-              }
-            },
-            onBargeIn = {
-              if ((fromVoice || handsFreeSessionActive) && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
-                startVoiceCapture()
-              }
-            },
-          )
-          return@launch
-        }
-
         val hasGoToBackground = parsedActions.any { it is DeviceAction.GoToBackground }
         val nonBgActions = parsedActions.filterNot { it is DeviceAction.GoToBackground }
         val singleOpenOnly = nonBgActions.singleOrNull() is DeviceAction.OpenApp
+        val singleWhatsappWithAccess =
+          nonBgActions.singleOrNull() is DeviceAction.SendWhatsAppDraft &&
+            AmAccessibilityService.instance != null
         val routeToAgentEngine =
-          (nonBgActions.isEmpty() || singleOpenOnly) &&
-            agentTaskEngine.looksLikeAutomationGoal(input)
+          ((nonBgActions.isEmpty() || singleOpenOnly) &&
+            agentTaskEngine.looksLikeAutomationGoal(input)) ||
+            singleWhatsappWithAccess
 
         if (routeToAgentEngine) {
           if (hasGoToBackground) {
@@ -876,10 +854,6 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             },
           )
           return@launch
-        }
-
-        if (sensitiveIntent != null && parsedActions.isEmpty()) {
-          noteList.add("Caution requested: ${sensitiveIntent.detailSummary}")
         }
 
         val wantsScreenVision =
@@ -1260,11 +1234,13 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     customVoiceId: String,
     onResult: (Boolean, String) -> Unit,
   ) {
-    val buildKey = CloudVoiceService.resolveDefaultBuildVoiceConfig().second
-    val effectiveKey =
-      CloudVoiceService.sanitizeConfiguredKey(apiKey).ifBlank {
-        CloudVoiceService.sanitizeConfiguredKey(preferences.value.customVoiceApiKey).ifBlank { buildKey }
+    val existingSaved =
+      if (preferences.value.voiceProvider == VoiceProvider.ELEVENLABS) {
+        CloudVoiceService.sanitizeConfiguredKey(preferences.value.customVoiceApiKey)
+      } else {
+        ""
       }
+    val effectiveKey = CloudVoiceService.sanitizeConfiguredKey(apiKey).ifBlank { existingSaved }
     val cleanVoiceId = customVoiceId.trim()
     if (useCustomVoiceId && cleanVoiceId.isEmpty()) {
       onResult(false, "Enter your custom ElevenLabs Voice ID or turn off the Custom Voice ID toggle.")
@@ -1314,6 +1290,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     customVoiceId: String = "",
     onResult: (Boolean, String) -> Unit,
   ) {
+    if (provider == VoiceProvider.LOCAL_DEFAULT) {
+      revertToDefaultVoice()
+      onResult(true, "Switched to Default Realistic Voice.")
+      return
+    }
     if (provider == VoiceProvider.ELEVENLABS) {
       saveElevenLabsSettings(
         apiKey = apiKey,

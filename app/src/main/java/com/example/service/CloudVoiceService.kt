@@ -59,8 +59,7 @@ object CloudVoiceService {
   }
 
   fun resolveDefaultBuildVoiceConfig(): Pair<VoiceProvider, String> {
-    val elevenKey = sanitizeConfiguredKey(BuildConfig.ELEVENLABS_API_KEY)
-    return VoiceProvider.ELEVENLABS to elevenKey
+    return VoiceProvider.LOCAL_DEFAULT to ""
   }
 
   fun inferProviderFromKey(rawKey: String): VoiceProvider? {
@@ -146,13 +145,13 @@ object CloudVoiceService {
       if (provider == VoiceProvider.LOCAL_DEFAULT || cleanKey.isBlank()) {
         throw CloudVoiceException(
           isAuthOrExpired = true,
-          message = "ElevenLabs API key is not configured.",
+          message = "${provider.label} API key is not configured.",
         )
       }
       if (!hasActiveNetwork(context)) {
         throw CloudVoiceException(
           isConnectivityIssue = true,
-          message = "Internet connection unavailable for ElevenLabs voice.",
+          message = "Internet connection unavailable for ${provider.label} voice.",
         )
       }
 
@@ -169,11 +168,11 @@ object CloudVoiceService {
             VoiceProvider.GOOGLE_CLOUD_TTS ->
               synthesizeGoogleCloud(cleanKey, text, language, speed, voiceStyle, customVoiceId, outFile)
             VoiceProvider.LOCAL_DEFAULT ->
-              throw CloudVoiceException(message = "Local device fallback selected.")
+              throw CloudVoiceException(message = "Local device voice selected.")
           }
         }
         if (!outFile.exists() || outFile.length() < 128L) {
-          throw CloudVoiceException(message = "ElevenLabs returned an empty audio stream.")
+          throw CloudVoiceException(message = "${provider.label} returned an empty audio stream.")
         }
         outFile
       } catch (t: Throwable) {

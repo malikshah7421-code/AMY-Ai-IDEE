@@ -491,10 +491,12 @@ class AmAccessibilityService : AccessibilityService() {
       if (!submitted) {
         submitted =
           tapByTextOrDesc("Send") ||
+            tapByTextOrDesc("بھیجیں") ||
             tapByTextOrDesc("Search") ||
             tapByTextOrDesc("Go") ||
             tapByTextOrDesc("Submit") ||
-            tapByTextOrDesc("Done")
+            tapByTextOrDesc("Done") ||
+            tapByTextOrDesc("Next")
       }
       return submitted || typed
     }

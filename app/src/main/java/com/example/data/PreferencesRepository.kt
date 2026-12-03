@@ -156,7 +156,7 @@ enum class VoiceProvider(val label: String, val subtitle: String) {
   GOOGLE_CLOUD_TTS("Google Cloud", "Neural2 / WaveNet (AIza...)"),
 }
 
-const val DEFAULT_GITHUB_REPO_SLUG = "Aneesmalik1172/Am-Ai"
+const val DEFAULT_GITHUB_REPO_SLUG = "malikshah7421-code/AMY-Ai-IDEE"
 
 data class AssistantPreferences(
   val userName: String = "Mr AM",
@@ -167,7 +167,7 @@ data class AssistantPreferences(
   val ttsSpeed: Float = 1.0f,
   val ttsPitch: Float = 1.0f,
   val ttsVoiceStyle: TtsVoiceStyle = TtsVoiceStyle.FEMALE_BALANCED,
-  val voiceProvider: VoiceProvider = VoiceProvider.ELEVENLABS,
+  val voiceProvider: VoiceProvider = VoiceProvider.LOCAL_DEFAULT,
   val customVoiceApiKey: String = "",
   val useCustomVoiceId: Boolean = false,
   val customVoiceId: String = "",
@@ -185,7 +185,7 @@ data class AssistantPreferences(
   val licenseExpiresAtMs: Long = 0L,
   val remoteManifestUrl: String = "",
   val featurePackVersion: Int = 1,
-  val featurePackNotes: String = "AMY AI Personal Agent, ElevenLabs Voice & Universal Device Control",
+  val featurePackNotes: String = "AMY AI Personal Agent, Natural High-Volume Voice & Fast Cross-App Automation",
   val githubRepoSlug: String = DEFAULT_GITHUB_REPO_SLUG,
   val lastSeenReleaseTag: String = "",
   val lastSeenCommitSha: String = "",
@@ -233,22 +233,20 @@ class PreferencesRepository(private val context: Context) {
         if (e is IOException) emit(emptyPreferences()) else throw e
       }
       .map { prefs ->
-        val buildVoice = CloudVoiceService.resolveDefaultBuildVoiceConfig()
         val savedProviderRaw = prefs[voiceProviderKey]
         val savedKey = CloudVoiceService.sanitizeConfiguredKey(prefs[customVoiceApiKeyPref])
         val parsedSavedProvider = enumValues<VoiceProvider>().firstOrNull { it.name == savedProviderRaw }
         val resolvedProvider =
-          when {
-            parsedSavedProvider == null || parsedSavedProvider == VoiceProvider.LOCAL_DEFAULT ->
-              VoiceProvider.ELEVENLABS
-            else -> parsedSavedProvider
+          if (parsedSavedProvider != null &&
+            parsedSavedProvider != VoiceProvider.LOCAL_DEFAULT &&
+            savedKey.isNotBlank()
+          ) {
+            parsedSavedProvider
+          } else {
+            VoiceProvider.LOCAL_DEFAULT
           }
         val resolvedVoiceKey =
-          when {
-            savedKey.isNotBlank() -> savedKey
-            resolvedProvider == VoiceProvider.ELEVENLABS -> buildVoice.second
-            else -> ""
-          }
+          if (resolvedProvider != VoiceProvider.LOCAL_DEFAULT) savedKey else ""
         val rawUserName = prefs[userNameKey]?.trim().orEmpty()
         val rawAssistantName = prefs[assistantNameKey]?.trim().orEmpty()
         AssistantPreferences(
@@ -283,8 +281,12 @@ class PreferencesRepository(private val context: Context) {
           remoteManifestUrl = prefs[remoteManifestKey] ?: "",
           featurePackVersion = prefs[featurePackVersionKey] ?: 1,
           featurePackNotes =
-            prefs[featurePackNotesKey] ?: "AMY AI Personal Agent, ElevenLabs Voice & Universal Device Control",
-          githubRepoSlug = prefs[githubRepoSlugKey]?.takeIf { it.isNotBlank() } ?: DEFAULT_GITHUB_REPO_SLUG,
+            prefs[featurePackNotesKey] ?: "AMY AI Personal Agent, Natural High-Volume Voice & Fast Cross-App Automation",
+          githubRepoSlug =
+            prefs[githubRepoSlugKey]
+              ?.trim()
+              ?.takeIf { it.isNotBlank() && !it.equals("Aneesmalik1172/Am-Ai", ignoreCase = true) }
+              ?: DEFAULT_GITHUB_REPO_SLUG,
           lastSeenReleaseTag = prefs[lastSeenReleaseTagKey] ?: "",
           lastSeenCommitSha = prefs[lastSeenCommitShaKey] ?: "",
           dismissedPackVersion = prefs[dismissedPackVersionKey] ?: 0,

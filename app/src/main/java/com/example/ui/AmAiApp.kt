@@ -591,6 +591,7 @@ fun AmAiApp(
               onConfirmCustomVoiceKey = vm::confirmCustomVoiceApiKey,
               onRetryElevenLabs = vm::retryElevenLabsVoice,
               onApproveDeviceFallbackVoice = vm::approveTemporaryDeviceVoice,
+              onRevertToDefaultVoice = vm::revertToDefaultVoice,
               onSelectMood = vm::updateMood,
               onUpdateVoiceLanguage = vm::updateVoiceLanguage,
               onUpdateTts = vm::updateTtsSettings,

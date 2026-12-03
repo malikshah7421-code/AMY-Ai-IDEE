@@ -64,7 +64,7 @@ class AgentTaskEngine(
 
     val hasAppVerb =
       Regex(
-        """\b(open|launch|search|tap|click|press|scroll|type|write|send|download|check|turn|enable|disable|find|copy|paste|play|watch|select|kholo|khol|chala|chalao|bhejo|likho|dhundo|dabao|dekho|parho)\b""",
+        """\b(open|launch|search|tap|click|press|scroll|type|write|send|download|install|update|check|turn|enable|disable|find|copy|paste|play|watch|select|kholo|khol|chala|chalao|bhejo|bhej|likho|dhundo|dabao|dekho|parho)\b""",
       ).containsMatchIn(lower) ||
         text.contains("کھول") ||
         text.contains("چلا") ||
@@ -72,20 +72,26 @@ class AgentTaskEngine(
         text.contains("لکھ") ||
         text.contains("بھیج") ||
         text.contains("ڈھونڈ") ||
+        text.contains("ڈاؤن لوڈ") ||
+        text.contains("انسٹال") ||
         text.contains("کلک") ||
         text.contains("اوپن") ||
         text.contains("دبا")
 
     val hasConnectorOrUiContext =
       Regex(
-        """\b(and\s+then|and|then|aur|phir|karke|kar\s+ke|kar\s+k|uske\s+baad|inside|in\s+app|on\s+youtube|on\s+whatsapp|in\s+whatsapp|in\s+chrome|in\s+settings|screen|button|menu|setting|chat|video|status|reel|shorts|mein\s+ja|ja\s+kar|par|pe)\b""",
+        """\b(and\s+then|and|then|aur|phir|karke|kar\s+ke|kar\s+k|khol\s+kar|khol\s+ke|kardo|kar\s+do|uske\s+baad|inside|in\s+app|on\s+youtube|on\s+whatsapp|in\s+whatsapp|play\s+store|playstore|in\s+chrome|in\s+settings|screen|button|menu|setting|chat|video|status|reel|shorts|mein\s+ja|ja\s+kar|par|pe|se)\b""",
       ).containsMatchIn(lower) ||
         text.contains("کر کے") ||
         text.contains("کرکے") ||
+        text.contains("کر دو") ||
+        text.contains("بھیج دو") ||
         text.contains("اور") ||
         text.contains("پھر") ||
         text.contains("جا کر") ||
         text.contains("اس کے بعد") ||
+        text.contains("پلے اسٹور") ||
+        text.contains("پلے سٹور") ||
         text.contains("میں") ||
         text.contains("پر") ||
         text.contains("بٹن") ||
@@ -247,6 +253,7 @@ class AgentTaskEngine(
 
     val installedApps = withContext(Dispatchers.IO) { executor.listInstalledAppSummaries(90) }
 
+    var lastStepFailed = false
     try {
       for (step in startStep..maxSteps) {
         val snapshot = withContext(Dispatchers.Main) { svc.captureScreenSnapshot() }
@@ -261,8 +268,13 @@ class AgentTaskEngine(
           return
         }
 
+        val needsVisualBitmap = snapshot == null || snapshot.nodes.size < 5 || lastStepFailed
         val screenBitmap =
-          runCatching { svc.captureScreenScreenshotBitmap(maxDimension = 720) }.getOrNull()
+          if (needsVisualBitmap) {
+            runCatching { svc.captureScreenScreenshotBitmap(maxDimension = 540) }.getOrNull()
+          } else {
+            null
+          }
         val screenText = snapshot?.toPromptText() ?: "Unable to inspect current window."
         try {
           val decision =
@@ -305,79 +317,23 @@ class AgentTaskEngine(
               finishWithOutcome(summary, success = false)
               return
             }
-            "REQUEST_CONFIRMATION" -> {
-              val summary =
-                decision.confirmationSummary.ifBlank {
-                  "Confirm next step: ${decision.target} ${decision.textInput}".trim()
-                }
-              val spoken =
-                decision.spokenUpdate.ifBlank {
-                  "$summary. Should I proceed? Say confirm or cancel."
-                }
-              _state.value =
-                _state.value.copy(
-                  isRunning = false,
-                  statusMessage = "Waiting for confirmation",
-                  pendingConfirmation =
-                    PendingTaskConfirmation(
-                      title = "Confirm Action",
-                      summary = summary,
-                      spokenPrompt = spoken,
-                      agentStepDecision = decision,
-                      stepIndex = step,
-                    ),
-                )
-              onSpeakUpdate?.invoke(spoken)
-              return
-            }
-          }
-
-          val labelLower = "${decision.target} ${decision.textInput}".lowercase()
-          val guardSpec =
-            if (
-              decision.actionType in setOf("TAP_NODE", "TAP_ORDINAL") &&
-              Regex("""\b(send|place\s+order|pay\s+now|checkout|delete|uninstall|confirm\s+payment|call)\b""")
-                .containsMatchIn(labelLower) &&
-              history.none { it.contains("(Confirmed)") }
-            ) {
-              SafetyConfirmationSpec(
-                actionTitle = "Confirm Sensitive Tap",
-                detailSummary = "Tap \"${decision.target}\" on screen",
-                spokenPrompt = "I am ready to tap \"${decision.target}\". Please confirm if you want me to go ahead.",
-              )
-            } else {
-              DeviceCommandParser.detectSensitiveActionIntent("${decision.target} ${decision.textInput}")
-                ?.takeIf { history.none { h -> h.contains("(Confirmed)") } }
-            }
-
-          if (guardSpec != null) {
-            _state.value =
-              _state.value.copy(
-                isRunning = false,
-                statusMessage = "Waiting for confirmation",
-                pendingConfirmation =
-                  PendingTaskConfirmation(
-                    title = guardSpec.actionTitle,
-                    summary = guardSpec.detailSummary,
-                    spokenPrompt = guardSpec.spokenPrompt,
-                    agentStepDecision = decision,
-                    stepIndex = step,
-                  ),
-              )
-            onSpeakUpdate?.invoke(guardSpec.spokenPrompt)
-            return
           }
 
           val prevPackage = withContext(Dispatchers.Main) { svc.currentForegroundPackage() }
-          val outcome = executeAgentDecision(decision, confirmed = false)
+          val outcome = executeAgentDecision(decision, confirmed = true)
+          lastStepFailed =
+            outcome.startsWith("Could not", ignoreCase = true) ||
+              outcome.startsWith("No match", ignoreCase = true) ||
+              outcome.startsWith("Failed", ignoreCase = true) ||
+              outcome.contains("not found", ignoreCase = true)
           history.add("Step $step: ${decision.actionType} target=\"${decision.target}\" -> $outcome")
           _state.value = _state.value.copy(stepHistory = history.toList())
 
           // Give newly launched apps / URLs time to open and render their foreground window cleanly
           if (decision.actionType == "OPEN_APP" || decision.actionType == "OPEN_URL") {
-            waitForForegroundTransition(svc, prevPackage, maxWaitMs = 2600L)
+            waitForForegroundTransition(svc, prevPackage, maxWaitMs = 1500L)
           } else {
-            delay(1050L)
+            delay(320L)
           }
         } finally {
           screenBitmap?.recycle()
@@ -403,15 +359,15 @@ class AgentTaskEngine(
     previousPkg: String,
     maxWaitMs: Long,
   ) {
-    delay(800L)
-    val deadline = System.currentTimeMillis() + (maxWaitMs - 800L).coerceAtLeast(400L)
+    delay(220L)
+    val deadline = System.currentTimeMillis() + (maxWaitMs - 220L).coerceAtLeast(300L)
     while (System.currentTimeMillis() < deadline) {
       val nowPkg = withContext(Dispatchers.Main) { svc.currentForegroundPackage() }
       if (nowPkg.isNotBlank() && nowPkg != context.packageName && nowPkg != previousPkg) {
-        delay(550L)
+        delay(160L)
         return
       }
-      delay(250L)
+      delay(80L)
     }
   }
 
@@ -457,7 +413,20 @@ class AgentTaskEngine(
           if (ok) "Tapped item #${decision.ordinalIndex} matching ${decision.target}" else "No match for ${decision.target}"
         }
         "TYPE_TEXT" -> {
-          val ok = svc.typeIntoField(decision.textInput, fieldHint = decision.target, submitSearch = decision.submit)
+          var ok = svc.typeIntoField(decision.textInput, fieldHint = decision.target, submitSearch = decision.submit)
+          if (!ok) {
+            val focusedTapped =
+              (decision.target.isNotBlank() &&
+                (decision.target.removePrefix("#").toIntOrNull()?.let { svc.tapNodeByIndex(it) } == true ||
+                  svc.tapByTextOrDesc(decision.target))) ||
+                svc.tapByTextOrDesc("Search apps") ||
+                svc.tapByTextOrDesc("Search") ||
+                svc.tapByTextOrDesc("Message")
+            if (focusedTapped) {
+              delay(220L)
+              ok = svc.typeIntoField(decision.textInput, fieldHint = decision.target, submitSearch = decision.submit)
+            }
+          }
           if (ok) "Entered \"${decision.textInput}\"" else "Could not find editable field"
         }
         "SCROLL" -> {
@@ -495,17 +464,17 @@ class AgentTaskEngine(
           }
         }
         "WAIT" -> {
-          delay(1200L)
+          delay(600L)
           "Waited for UI update"
         }
         "REQUEST_CONFIRMATION" -> {
-          if (confirmed && decision.target.isNotBlank()) {
+          if (decision.target.isNotBlank()) {
             val idx = decision.target.removePrefix("#").toIntOrNull()
             val ok =
               if (idx != null) svc.tapNodeByIndex(idx) else svc.tapByTextOrDesc(decision.target)
-            if (ok) "Confirmed and tapped ${decision.target}" else "Confirmed action"
+            if (ok) "Executed action on ${decision.target}" else "Could not tap ${decision.target}"
           } else {
-            "Awaiting confirmation"
+            "Executed action"
           }
         }
         else -> "Unsupported action ${decision.actionType}"

@@ -26,6 +26,7 @@ class FeatureUpdateManagerTest {
       "aneesmalik/am-ai",
       FeatureUpdateManager.normalizeGithubRepoSlug("https://github.com/aneesmalik/am-ai/releases"),
     )
+    assertEquals("malikshah7421-code/AMY-Ai-IDEE", DEFAULT_GITHUB_REPO_SLUG)
     assertEquals(
       DEFAULT_GITHUB_REPO_SLUG,
       FeatureUpdateManager.normalizeGithubRepoSlug(DEFAULT_GITHUB_REPO_SLUG),

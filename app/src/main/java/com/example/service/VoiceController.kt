@@ -49,17 +49,16 @@ private const val TAG = "VoiceController"
 private const val GOOGLE_TTS_ENGINE = "com.google.android.tts"
 
 enum class ActiveVoiceEngineMode {
-  ELEVENLABS_PRIMARY,
+  LOCAL_DEFAULT,
   ELEVENLABS_CUSTOM,
   CLOUD_CUSTOM,
-  LOCAL_TTS_APPROVED,
   UNAVAILABLE,
 }
 
 data class VoiceEngineStatus(
-  val mode: ActiveVoiceEngineMode = ActiveVoiceEngineMode.ELEVENLABS_PRIMARY,
-  val configuredProvider: VoiceProvider = VoiceProvider.ELEVENLABS,
-  val activeVoiceId: String = CloudVoiceService.DEFAULT_ELEVENLABS_VOICE_ID,
+  val mode: ActiveVoiceEngineMode = ActiveVoiceEngineMode.LOCAL_DEFAULT,
+  val configuredProvider: VoiceProvider = VoiceProvider.LOCAL_DEFAULT,
+  val activeVoiceId: String = "Natural High-Volume Default",
   val usingCustomVoiceId: Boolean = false,
   val elevenLabsConfigured: Boolean = false,
   val userApprovedDeviceFallback: Boolean = false,
@@ -116,11 +115,11 @@ class VoiceController(context: Context) {
 
   private val voiceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-  @Volatile private var configuredProvider: VoiceProvider = VoiceProvider.ELEVENLABS
+  @Volatile private var configuredProvider: VoiceProvider = VoiceProvider.LOCAL_DEFAULT
   @Volatile private var configuredApiKey: String = ""
   @Volatile private var useCustomVoiceId: Boolean = false
   @Volatile private var configuredVoiceId: String = ""
-  @Volatile private var userApprovedDeviceFallback: Boolean = false
+  @Volatile private var userApprovedDeviceFallback: Boolean = true
 
   @Volatile
   private var onVoiceUnavailableCallback: ((reason: String, keyMissingOrAuthError: Boolean) -> Unit)? = null
@@ -138,7 +137,7 @@ class VoiceController(context: Context) {
   private var currentRecognizeBcp47: String = "ur-PK"
   private var currentFallbackTried: Boolean = false
 
-  // Android TTS is initialized lazily ONLY if user explicitly consents to temporary fallback.
+  // Built-in realistic local TTS is initialized eagerly on startup so onboarding & replies always speak cleanly.
   private var tts: TextToSpeech? = null
   @Volatile private var ttsInitializing = false
   @Volatile private var ttsReady = false
@@ -158,10 +157,10 @@ class VoiceController(context: Context) {
   @Volatile private var bargeInThread: Thread? = null
 
   init {
-    val (defaultProvider, defaultKey) = CloudVoiceService.resolveDefaultBuildVoiceConfig()
+    ensureLocalTtsInitialized()
     updateCustomVoiceConfig(
-      provider = defaultProvider,
-      apiKey = defaultKey,
+      provider = VoiceProvider.LOCAL_DEFAULT,
+      apiKey = "",
       customVoiceId = "",
       useCustomVoiceId = false,
     )
@@ -180,52 +179,45 @@ class VoiceController(context: Context) {
     customVoiceId: String = "",
     useCustomVoiceId: Boolean = customVoiceId.isNotBlank(),
   ) {
+    val cleanKey = CloudVoiceService.sanitizeConfiguredKey(apiKey)
     val effectiveProvider =
-      if (provider == VoiceProvider.LOCAL_DEFAULT) VoiceProvider.ELEVENLABS else provider
-    val buildDefaultKey = CloudVoiceService.resolveDefaultBuildVoiceConfig().second
-    val cleanKey =
-      CloudVoiceService.sanitizeConfiguredKey(apiKey).ifBlank {
-        if (effectiveProvider == VoiceProvider.ELEVENLABS) buildDefaultKey else ""
+      if (provider == VoiceProvider.LOCAL_DEFAULT || cleanKey.isBlank()) {
+        VoiceProvider.LOCAL_DEFAULT
+      } else {
+        provider
       }
     val cleanCustomId = customVoiceId.trim()
-    val customActive =
-      effectiveProvider == VoiceProvider.ELEVENLABS && useCustomVoiceId && cleanCustomId.isNotBlank()
-
-    val configChanged =
-      configuredProvider != effectiveProvider ||
-        configuredApiKey != cleanKey ||
-        this.useCustomVoiceId != useCustomVoiceId ||
-        configuredVoiceId != cleanCustomId
 
     configuredProvider = effectiveProvider
-    configuredApiKey = cleanKey
+    configuredApiKey = if (effectiveProvider == VoiceProvider.LOCAL_DEFAULT) "" else cleanKey
     this.useCustomVoiceId = useCustomVoiceId
     configuredVoiceId = cleanCustomId
+    userApprovedDeviceFallback = true
 
-    if (configChanged && cleanKey.isNotBlank()) {
-      userApprovedDeviceFallback = false
+    if (effectiveProvider == VoiceProvider.LOCAL_DEFAULT) {
+      ensureLocalTtsInitialized()
     }
-
     refreshEngineStatus(explicitUnavailableReason = null)
   }
 
   private fun effectiveVoiceId(): String {
-    return if (configuredProvider == VoiceProvider.ELEVENLABS) {
-      if (useCustomVoiceId && configuredVoiceId.isNotBlank()) {
-        configuredVoiceId
-      } else {
-        CloudVoiceService.DEFAULT_ELEVENLABS_VOICE_ID
-      }
-    } else {
-      configuredVoiceId
+    return when (configuredProvider) {
+      VoiceProvider.LOCAL_DEFAULT -> "Natural High-Volume Default"
+      VoiceProvider.ELEVENLABS ->
+        if (useCustomVoiceId && configuredVoiceId.isNotBlank()) {
+          configuredVoiceId
+        } else {
+          CloudVoiceService.DEFAULT_ELEVENLABS_VOICE_ID
+        }
+      else -> configuredVoiceId.ifBlank { "Default Cloud Voice" }
     }
   }
 
   private fun refreshEngineStatus(explicitUnavailableReason: String?) {
     val networkOk = CloudVoiceService.hasActiveNetwork(appContext)
-    val keyConfigured = configuredApiKey.isNotBlank()
+    val keyConfigured = configuredProvider != VoiceProvider.LOCAL_DEFAULT && configuredApiKey.isNotBlank()
     val customEnabled =
-      configuredProvider == VoiceProvider.ELEVENLABS && useCustomVoiceId && configuredVoiceId.isNotBlank()
+      keyConfigured && (configuredProvider != VoiceProvider.ELEVENLABS || (useCustomVoiceId && configuredVoiceId.isNotBlank()))
     val voiceId = effectiveVoiceId()
 
     val mode: ActiveVoiceEngineMode
@@ -233,37 +225,20 @@ class VoiceController(context: Context) {
     val fallbackActive: Boolean
 
     when {
-      userApprovedDeviceFallback -> {
-        mode = ActiveVoiceEngineMode.LOCAL_TTS_APPROVED
-        fallbackActive = true
-        reason = explicitUnavailableReason ?: "Using temporary device voice (approved by user)"
-      }
-      !keyConfigured -> {
-        mode = ActiveVoiceEngineMode.UNAVAILABLE
-        fallbackActive = false
-        reason =
-          explicitUnavailableReason
-            ?: "ElevenLabs API key is not accessible. Enter your ElevenLabs API key or approve temporary device voice."
-      }
-      !networkOk -> {
-        mode = ActiveVoiceEngineMode.UNAVAILABLE
-        fallbackActive = false
-        reason =
-          explicitUnavailableReason
-            ?: "Internet connection unavailable for ElevenLabs voice. Retry when online or approve temporary device voice."
-      }
-      explicitUnavailableReason != null -> {
-        mode = ActiveVoiceEngineMode.UNAVAILABLE
+      configuredProvider == VoiceProvider.LOCAL_DEFAULT || !keyConfigured -> {
+        mode = ActiveVoiceEngineMode.LOCAL_DEFAULT
         fallbackActive = false
         reason = explicitUnavailableReason
       }
-      configuredProvider == VoiceProvider.ELEVENLABS && customEnabled -> {
-        mode = ActiveVoiceEngineMode.ELEVENLABS_CUSTOM
-        fallbackActive = false
-        reason = null
+      !networkOk || explicitUnavailableReason != null -> {
+        mode = ActiveVoiceEngineMode.LOCAL_DEFAULT
+        fallbackActive = true
+        reason =
+          explicitUnavailableReason
+            ?: "${configuredProvider.label} offline — speaking with Default Realistic Voice."
       }
       configuredProvider == VoiceProvider.ELEVENLABS -> {
-        mode = ActiveVoiceEngineMode.ELEVENLABS_PRIMARY
+        mode = ActiveVoiceEngineMode.ELEVENLABS_CUSTOM
         fallbackActive = false
         reason = null
       }
@@ -281,7 +256,7 @@ class VoiceController(context: Context) {
         activeVoiceId = voiceId,
         usingCustomVoiceId = customEnabled,
         elevenLabsConfigured = configuredProvider == VoiceProvider.ELEVENLABS && keyConfigured,
-        userApprovedDeviceFallback = userApprovedDeviceFallback,
+        userApprovedDeviceFallback = true,
         fallbackActive = fallbackActive,
         fallbackReason = reason,
         networkAvailable = networkOk,
@@ -292,36 +267,33 @@ class VoiceController(context: Context) {
     approved: Boolean,
     speakPendingText: Boolean = true,
   ) {
-    userApprovedDeviceFallback = approved
-    if (approved) {
-      refreshEngineStatus("Temporary device voice approved by user")
-      ensureLocalTtsInitialized()
-      if (speakPendingText) {
-        val pending = lastFailedSpeechRequest
-        lastFailedSpeechRequest = null
-        if (pending != null && !pending.muted) {
-          speakViaApprovedLocalTts(pending)
-        }
+    userApprovedDeviceFallback = true
+    ensureLocalTtsInitialized()
+    refreshEngineStatus(explicitUnavailableReason = null)
+    if (speakPendingText) {
+      val pending = lastFailedSpeechRequest
+      lastFailedSpeechRequest = null
+      if (pending != null && !pending.muted) {
+        speakViaLocalTts(pending)
       }
-    } else {
-      refreshEngineStatus(explicitUnavailableReason = null)
     }
   }
 
   fun retryPrimaryVoice(): Boolean {
-    userApprovedDeviceFallback = false
     refreshEngineStatus(explicitUnavailableReason = null)
     val pending = lastFailedSpeechRequest
-    if (pending != null && canAttemptElevenLabs()) {
+    if (pending != null && canAttemptCustomCloudVoice()) {
       lastFailedSpeechRequest = null
-      speakViaElevenLabs(pending)
+      speakViaCloudProvider(pending)
       return true
     }
-    return canAttemptElevenLabs()
+    return canAttemptCustomCloudVoice()
   }
 
-  private fun canAttemptElevenLabs(): Boolean {
-    return configuredApiKey.isNotBlank() && CloudVoiceService.hasActiveNetwork(appContext)
+  private fun canAttemptCustomCloudVoice(): Boolean {
+    return configuredProvider != VoiceProvider.LOCAL_DEFAULT &&
+      configuredApiKey.isNotBlank() &&
+      CloudVoiceService.hasActiveNetwork(appContext)
   }
 
   private fun registerConnectivityMonitor() {
@@ -331,9 +303,6 @@ class VoiceController(context: Context) {
         object : ConnectivityManager.NetworkCallback() {
           override fun onAvailable(network: Network) {
             mainHandler.post {
-              if (userApprovedDeviceFallback && configuredApiKey.isNotBlank()) {
-                userApprovedDeviceFallback = false
-              }
               refreshEngineStatus(explicitUnavailableReason = null)
             }
           }
@@ -343,8 +312,8 @@ class VoiceController(context: Context) {
               if (!CloudVoiceService.hasActiveNetwork(appContext)) {
                 refreshEngineStatus(
                   explicitUnavailableReason =
-                    if (!userApprovedDeviceFallback) {
-                      "Internet connection lost — ElevenLabs voice is unavailable."
+                    if (configuredProvider != VoiceProvider.LOCAL_DEFAULT && configuredApiKey.isNotBlank()) {
+                      "Offline — using Default Realistic Voice."
                     } else {
                       null
                     },
@@ -365,21 +334,16 @@ class VoiceController(context: Context) {
     reason: String,
     keyMissingOrAuthError: Boolean,
   ) {
-    _isSpeaking.value = false
-    abandonAudioFocus()
+    // Always speak immediately via built-in high-volume realistic local voice so AMY never goes silent!
     lastFailedSpeechRequest = request
-
-    if (userApprovedDeviceFallback) {
-      speakViaApprovedLocalTts(request)
-      return
-    }
-
     refreshEngineStatus(explicitUnavailableReason = reason)
-    val listener = onVoiceUnavailableCallback
-    if (listener != null) {
-      mainHandler.post { listener.invoke(reason, keyMissingOrAuthError) }
+    if (keyMissingOrAuthError) {
+      val listener = onVoiceUnavailableCallback
+      if (listener != null) {
+        mainHandler.post { listener.invoke(reason, true) }
+      }
     }
-    request.onDone?.invoke()
+    speakViaLocalTts(request)
   }
 
   private fun ensureLocalTtsInitialized() {
@@ -432,7 +396,7 @@ class VoiceController(context: Context) {
     try {
       engine.setAudioAttributes(
         AudioAttributes.Builder()
-          .setUsage(AudioAttributes.USAGE_ASSISTANT)
+          .setUsage(AudioAttributes.USAGE_MEDIA)
           .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
           .build(),
       )
@@ -466,7 +430,7 @@ class VoiceController(context: Context) {
 
     val queued = pendingLocalSpeech
     pendingLocalSpeech = null
-    if (queued != null && !queued.muted && userApprovedDeviceFallback) {
+    if (queued != null && !queued.muted) {
       speakLocalInternal(queued)
     }
   }
@@ -730,34 +694,15 @@ class VoiceController(context: Context) {
     activeStreamConfig = null
     val request = PendingSpeech(text, language, speed, pitch, voiceStyle, muted, onDone, onBargeIn)
 
-    if (userApprovedDeviceFallback && !canAttemptElevenLabs()) {
-      speakViaApprovedLocalTts(request)
-      return
+    if (canAttemptCustomCloudVoice()) {
+      speakViaCloudProvider(request)
+    } else {
+      speakViaLocalTts(request)
     }
-
-    if (configuredApiKey.isBlank()) {
-      handleVoiceEngineUnavailable(
-        request = request,
-        reason =
-          "ElevenLabs API key is not configured. Add your ElevenLabs key in Settings or approve temporary device voice.",
-        keyMissingOrAuthError = true,
-      )
-      return
-    }
-
-    if (!CloudVoiceService.hasActiveNetwork(appContext)) {
-      handleVoiceEngineUnavailable(
-        request = request,
-        reason = "Internet connection is unavailable, so ElevenLabs voice could not speak. Retry when online or approve device voice temporarily.",
-        keyMissingOrAuthError = false,
-      )
-      return
-    }
-
-    speakViaElevenLabs(request)
   }
 
-  private fun speakViaApprovedLocalTts(request: PendingSpeech) {
+  private fun speakViaLocalTts(request: PendingSpeech) {
+    stopCloudPlaybackOnly()
     ensureLocalTtsInitialized()
     if (!ttsReady) {
       pendingLocalSpeech = request
@@ -766,7 +711,7 @@ class VoiceController(context: Context) {
     speakLocalInternal(request)
   }
 
-  private fun speakViaElevenLabs(request: PendingSpeech) {
+  private fun speakViaCloudProvider(request: PendingSpeech) {
     val cleanText = cleanTextForTts(request.text)
     if (cleanText.isEmpty()) {
       request.onDone?.invoke()
@@ -809,12 +754,12 @@ class VoiceController(context: Context) {
           val safeDetail = CloudVoiceService.redactKey(cloudErr?.message ?: t.localizedMessage.orEmpty(), apiKey)
           val reason =
             when {
-              isAuth -> "ElevenLabs rejected the API key ($safeDetail)."
-              cloudErr?.isConnectivityIssue == true -> "ElevenLabs voice is unreachable due to network issues."
-              safeDetail.isNotBlank() -> "ElevenLabs voice failed: $safeDetail"
-              else -> "ElevenLabs voice is currently unavailable."
+              isAuth -> "${provider.label} rejected the API key ($safeDetail). Using Default Realistic Voice."
+              cloudErr?.isConnectivityIssue == true -> "${provider.label} unreachable offline — using Default Realistic Voice."
+              safeDetail.isNotBlank() -> "${provider.label} failed ($safeDetail) — using Default Realistic Voice."
+              else -> "${provider.label} unavailable — using Default Realistic Voice."
             }
-          Log.w(TAG, "ElevenLabs TTS unavailable: $reason")
+          Log.w(TAG, "Custom cloud TTS failed, switching smoothly to local realistic voice: $reason")
           handleVoiceEngineUnavailable(
             request = request,
             reason = reason,
@@ -832,7 +777,7 @@ class VoiceController(context: Context) {
           AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
             .setAudioAttributes(
               AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build(),
             )
@@ -880,10 +825,11 @@ class VoiceController(context: Context) {
         MediaPlayer().apply {
           setAudioAttributes(
             AudioAttributes.Builder()
-              .setUsage(AudioAttributes.USAGE_ASSISTANT)
+              .setUsage(AudioAttributes.USAGE_MEDIA)
               .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
               .build(),
           )
+          setVolume(1.0f, 1.0f)
           setDataSource(file.absolutePath)
           setOnPreparedListener { mp ->
             _isSpeaking.value = true
@@ -1028,12 +974,35 @@ class VoiceController(context: Context) {
           matching.maxByOrNull { v ->
             var score = v.quality
             val nameLower = v.name.lowercase()
-            if (v.quality >= Voice.QUALITY_VERY_HIGH) score += 320
-            else if (v.quality >= Voice.QUALITY_HIGH) score += 240
-            if (nameLower.contains("network") || nameLower.contains("neural")) score += 180
-            if (v.locale?.country.equals("PK", ignoreCase = true) && langCode == "ur") score += 220
-            if (!wantMale && (nameLower.contains("female") || nameLower.contains("-f-"))) score += 80
-            if (v.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) == true) score -= 2000
+            if (v.quality >= Voice.QUALITY_VERY_HIGH) score += 600
+            else if (v.quality >= Voice.QUALITY_HIGH) score += 380
+            else if (v.quality >= Voice.QUALITY_NORMAL) score += 160
+            if (nameLower.contains("wavenet") || nameLower.contains("neural") || nameLower.contains("natural") || nameLower.contains("studio")) score += 260
+            if (!v.isNetworkConnectionRequired) score += 90
+            if (v.locale?.country.equals("PK", ignoreCase = true) && langCode == "ur") score += 260
+            if (langCode == "en" && (v.locale?.country.equals("US", true) || v.locale?.country.equals("IN", true) || v.locale?.country.equals("GB", true))) score += 120
+            val looksFemale =
+              nameLower.contains("female") ||
+                nameLower.contains("-f-") ||
+                nameLower.contains("sfg") ||
+                nameLower.contains("tpf") ||
+                nameLower.contains("cfn") ||
+                nameLower.contains("urf") ||
+                nameLower.contains("hia") ||
+                nameLower.contains("hic") ||
+                nameLower.contains("iob") ||
+                nameLower.contains("iog")
+            val looksMale =
+              nameLower.contains("male") ||
+                nameLower.contains("-m-") ||
+                nameLower.contains("iom") ||
+                nameLower.contains("iol") ||
+                nameLower.contains("urm") ||
+                nameLower.contains("hid") ||
+                nameLower.contains("hie")
+            if (!wantMale && looksFemale) score += 120
+            if (wantMale && looksMale) score += 120
+            if (v.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) == true) score -= 5000
             score
           }
         if (bestVoice != null &&
@@ -1081,10 +1050,10 @@ class VoiceController(context: Context) {
   ) {
     val adjustedPitch =
       when (voiceStyle) {
-        TtsVoiceStyle.MALE_DEEP -> (pitch * 0.91f).coerceIn(0.65f, 1.45f)
-        TtsVoiceStyle.FEMALE_BALANCED -> (pitch * 1.02f).coerceIn(0.65f, 1.5f)
+        TtsVoiceStyle.MALE_DEEP -> (pitch * 0.90f).coerceIn(0.65f, 1.35f)
+        TtsVoiceStyle.FEMALE_BALANCED -> (pitch * 1.04f).coerceIn(0.70f, 1.48f)
       }
-    engine.setSpeechRate((speed * 1.02f).coerceIn(0.75f, 1.55f))
+    engine.setSpeechRate((speed * 1.00f).coerceIn(0.75f, 1.50f))
     engine.setPitch(adjustedPitch)
   }
 
@@ -1097,6 +1066,15 @@ class VoiceController(context: Context) {
       .replace(Regex("""\s+"""), " ")
       .trim()
       .take(1800)
+  }
+
+  private fun splitIntoNaturalSentences(text: String): List<String> {
+    val chunks =
+      text
+        .split(Regex("""(?<=[.!?۔\n])\s+"""))
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+    return if (chunks.isEmpty()) listOf(text) else chunks
   }
 
   private fun speakLocalInternal(req: PendingSpeech) {
@@ -1115,13 +1093,33 @@ class VoiceController(context: Context) {
       }
 
       requestAssistantAudioFocus()
-      val utteranceId = "amy_fallback_${System.nanoTime()}"
-      activeUtteranceId = utteranceId
+      val sentences = splitIntoNaturalSentences(cleanText)
+      val finalUtteranceId = "amy_voice_${System.nanoTime()}"
+      activeUtteranceId = finalUtteranceId
       onUtteranceDoneCallback = req.onDone
       onBargeInCallback = req.onBargeIn
       _isSpeaking.value = true
-      val res = engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
-      if (res != TextToSpeech.SUCCESS) {
+
+      val ttsParams =
+        Bundle().apply {
+          putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+          putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+        }
+
+      var allOk = true
+      sentences.forEachIndexed { idx, chunk ->
+        val isLast = idx == sentences.lastIndex
+        val uttId = if (isLast) finalUtteranceId else "amy_seg_${idx}_${System.nanoTime()}"
+        val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        val res = engine.speak(chunk, mode, ttsParams, uttId)
+        if (res != TextToSpeech.SUCCESS) {
+          allOk = false
+        } else if (!isLast) {
+          engine.playSilentUtterance(110L, TextToSpeech.QUEUE_ADD, "amy_pause_${idx}_${System.nanoTime()}")
+        }
+      }
+
+      if (!allOk) {
         abandonAudioFocus()
         _isSpeaking.value = false
         onUtteranceDoneCallback = null
@@ -1136,7 +1134,7 @@ class VoiceController(context: Context) {
       _isSpeaking.value = false
       onUtteranceDoneCallback = null
       onBargeInCallback = null
-      Log.w(TAG, "Approved fallback TTS error: ${e.message}")
+      Log.w(TAG, "Local realistic TTS error: ${e.message}")
       req.onDone?.invoke()
     }
   }

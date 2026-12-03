@@ -183,7 +183,7 @@ fun HomeScreen(
               when {
                 agentTaskState.isRunning -> "Running Step ${agentTaskState.currentStepNumber}/${agentTaskState.maxSteps}"
                 isListening -> "${preferences.assistantName} is listening…"
-                isSpeaking -> "${preferences.assistantName} is speaking (ElevenLabs)…"
+                isSpeaking -> "${preferences.assistantName} is speaking…"
                 isGenerating -> "${preferences.assistantName} is thinking…"
                 preferences.handsFreeAutoListen -> "${preferences.assistantName} · Hands-Free (${preferences.voiceLanguage.label})"
                 else -> "${preferences.assistantName} is ready · ${preferences.voiceLanguage.label}"
