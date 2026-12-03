@@ -90,6 +90,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.BuildConfig
+import com.example.data.ApkUpdateManager
 import com.example.data.ApkVerificationResult
 import com.example.data.AssistantMood
 import com.example.data.AssistantPreferences
@@ -156,6 +157,9 @@ fun SettingsScreen(
   onCancelApkDownload: () -> Unit,
   onInstallDownloadedApk: () -> Unit,
   onOpenUnknownSourcesSettings: () -> Unit,
+  onUninstallOldApp: () -> Unit = {},
+  onOpenAppInfo: () -> Unit = {},
+  onOpenReleaseInBrowser: (String) -> Unit = {},
   onCompleteReadyInstall: () -> Unit,
   onDismissUpdateSheet: () -> Unit,
   onSaveGithubRepo: (String, (Boolean, String) -> Unit) -> Unit,
@@ -1189,10 +1193,13 @@ fun SettingsScreen(
               Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                   text =
-                    if (availableUpdateSummary.buildInProgress) {
-                      "New GitHub build #${availableUpdateSummary.buildRunNumber} compiling…"
-                    } else {
-                      "Update Available: v${availableUpdateSummary.sheet.targetVersionLabel}"
+                    when {
+                      availableUpdateSummary.buildInProgress ->
+                        "New GitHub build #${availableUpdateSummary.buildRunNumber} compiling…"
+                      availableUpdateSummary.sheet.sizeLabel.isNotBlank() ->
+                        "Update Available: v${availableUpdateSummary.sheet.targetVersionLabel} • ${availableUpdateSummary.sheet.sizeLabel}"
+                      else ->
+                        "Update Available: v${availableUpdateSummary.sheet.targetVersionLabel}"
                     },
                   style = MaterialTheme.typography.titleSmall,
                   color = if (availableUpdateSummary.buildInProgress) AmberTrial else SkyCyan,
@@ -1241,16 +1248,60 @@ fun SettingsScreen(
             }
           }
           is AppUpdateUiState.Error -> {
-            Row(
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              Icon(Icons.Filled.ErrorOutline, contentDescription = null, tint = CrimsonAlert, modifier = Modifier.size(16.dp))
-              Text(
-                text = appUpdateState.message,
-                style = MaterialTheme.typography.bodySmall,
-                color = CrimsonAlert,
-              )
+            val conflict =
+              appUpdateState.hasSignatureConflict ||
+                ApkUpdateManager.isSignatureConflictMessage(appUpdateState.message)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Icon(
+                  Icons.Filled.ErrorOutline,
+                  contentDescription = null,
+                  tint = if (conflict) AmberTrial else CrimsonAlert,
+                  modifier = Modifier.size(16.dp),
+                )
+                Text(
+                  text = appUpdateState.message,
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (conflict) AmberTrial else CrimsonAlert,
+                )
+              }
+              if (conflict) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  OutlinedButton(
+                    onClick = onUninstallOldApp,
+                    border = BorderStroke(1.dp, AmberTrial),
+                    modifier = Modifier.weight(1f).height(44.dp).testTag("settings_uninstall_old_app_button"),
+                  ) {
+                    Text("Uninstall Old", color = AmberTrial, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                  }
+                  OutlinedButton(
+                    onClick = onOpenAppInfo,
+                    border = BorderStroke(1.dp, SkyCyan.copy(alpha = 0.65f)),
+                    modifier = Modifier.weight(1f).height(44.dp).testTag("settings_update_app_info_button"),
+                  ) {
+                    Text("App Info", color = SkyCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                  }
+                }
+                val releaseUrl =
+                  appUpdateState.releaseHtmlUrl.ifBlank {
+                    availableUpdateSummary?.sheet?.latestRelease?.htmlUrl.orEmpty()
+                  }
+                if (releaseUrl.startsWith("https://")) {
+                  OutlinedButton(
+                    onClick = { onOpenReleaseInBrowser(releaseUrl) },
+                    border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.7f)),
+                    modifier = Modifier.fillMaxWidth().height(42.dp).testTag("settings_open_github_release_button"),
+                  ) {
+                    Text("Open GitHub Release APK", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                  }
+                }
+              }
             }
           }
           else -> Unit
@@ -1395,9 +1446,15 @@ fun SettingsScreen(
             verification = null,
             installerMessage = null,
             needsUnknownSourcesPermission = false,
+            hasSignatureConflict = false,
             onLater = onDismissUpdateSheet,
             onCancelDownload = {},
             onOpenUnknownSources = {},
+            onUninstallOldApp = onUninstallOldApp,
+            onOpenAppInfo = onOpenAppInfo,
+            onOpenReleaseInBrowser = {
+              onOpenReleaseInBrowser(appUpdateState.sheet.latestRelease?.htmlUrl.orEmpty())
+            },
             onPrimaryAction = onStartUpdateInstall,
           )
         }
@@ -1413,9 +1470,15 @@ fun SettingsScreen(
             verification = null,
             installerMessage = null,
             needsUnknownSourcesPermission = false,
+            hasSignatureConflict = false,
             onLater = onDismissUpdateSheet,
             onCancelDownload = onCancelApkDownload,
             onOpenUnknownSources = {},
+            onUninstallOldApp = onUninstallOldApp,
+            onOpenAppInfo = onOpenAppInfo,
+            onOpenReleaseInBrowser = {
+              onOpenReleaseInBrowser(appUpdateState.sheet.latestRelease?.htmlUrl.orEmpty())
+            },
             onPrimaryAction = {},
           )
         }
@@ -1431,9 +1494,18 @@ fun SettingsScreen(
             verification = appUpdateState.verification,
             installerMessage = appUpdateState.installerMessage,
             needsUnknownSourcesPermission = appUpdateState.needsUnknownSourcesPermission,
+            hasSignatureConflict =
+              appUpdateState.hasSignatureConflict ||
+                (appUpdateState.verification?.signingMatch == false) ||
+                ApkUpdateManager.isSignatureConflictMessage(appUpdateState.installerMessage),
             onLater = onDismissUpdateSheet,
             onCancelDownload = {},
             onOpenUnknownSources = onOpenUnknownSourcesSettings,
+            onUninstallOldApp = onUninstallOldApp,
+            onOpenAppInfo = onOpenAppInfo,
+            onOpenReleaseInBrowser = {
+              onOpenReleaseInBrowser(appUpdateState.sheet.latestRelease?.htmlUrl.orEmpty())
+            },
             onPrimaryAction = {
               if (appUpdateState.verification != null) {
                 onInstallDownloadedApk()
@@ -1531,9 +1603,13 @@ private fun UpdateAvailableBottomSheetContent(
   verification: ApkVerificationResult?,
   installerMessage: String?,
   needsUnknownSourcesPermission: Boolean,
+  hasSignatureConflict: Boolean,
   onLater: () -> Unit,
   onCancelDownload: () -> Unit,
   onOpenUnknownSources: () -> Unit,
+  onUninstallOldApp: () -> Unit,
+  onOpenAppInfo: () -> Unit,
+  onOpenReleaseInBrowser: () -> Unit,
   onPrimaryAction: () -> Unit,
 ) {
   val currentDisplay =
@@ -1602,6 +1678,47 @@ private fun UpdateAvailableBottomSheetContent(
       }
     }
 
+    if (sheet.isDeltaUpdate) {
+      val savedMb = ((sheet.fullApkSizeBytes - sheet.deltaDownloadBytes).coerceAtLeast(0L)) / (1024f * 1024f)
+      val deltaMb = sheet.deltaDownloadBytes / (1024f * 1024f)
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = ObsidianBg,
+        border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth().testTag("smart_delta_badge"),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Icon(
+            Icons.Filled.AutoAwesome,
+            contentDescription = null,
+            tint = EmeraldAccent,
+            modifier = Modifier.size(16.dp),
+          )
+          Text(
+            text =
+              if (savedMb >= 0.1f) {
+                "Smart Delta Update: %.1f MB download (saves %.1f MB)".format(deltaMb, savedMb)
+              } else {
+                "Smart Delta Update: %.1f MB download".format(deltaMb)
+              },
+            style = MaterialTheme.typography.bodySmall,
+            color = EmeraldAccent,
+            fontWeight = FontWeight.SemiBold,
+          )
+        }
+      }
+    } else if (sheet.sizeLabel.isNotBlank() && progress == null) {
+      Text(
+        text = "Package size: ${sheet.sizeLabel}",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+
     if (progress != null) {
       Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -1649,10 +1766,11 @@ private fun UpdateAvailableBottomSheetContent(
     }
 
     if (verification != null) {
+      val sigOk = verification.signingMatch && !hasSignatureConflict
       Surface(
         shape = RoundedCornerShape(12.dp),
         color = ObsidianBg,
-        border = BorderStroke(1.dp, if (verification.signingMatch) EmeraldAccent.copy(alpha = 0.6f) else AmberTrial),
+        border = BorderStroke(1.dp, if (sigOk) EmeraldAccent.copy(alpha = 0.6f) else AmberTrial),
         modifier = Modifier.fillMaxWidth(),
       ) {
         Row(
@@ -1663,7 +1781,7 @@ private fun UpdateAvailableBottomSheetContent(
           Icon(
             Icons.Filled.VerifiedUser,
             contentDescription = null,
-            tint = if (verification.signingMatch) EmeraldAccent else AmberTrial,
+            tint = if (sigOk) EmeraldAccent else AmberTrial,
             modifier = Modifier.size(18.dp),
           )
           Text(
@@ -1675,6 +1793,39 @@ private fun UpdateAvailableBottomSheetContent(
       }
     } else if (!installerMessage.isNullOrBlank()) {
       Text(installerMessage, style = MaterialTheme.typography.bodySmall, color = AmberTrial)
+    }
+
+    if (hasSignatureConflict) {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          OutlinedButton(
+            onClick = onUninstallOldApp,
+            border = BorderStroke(1.dp, AmberTrial),
+            modifier = Modifier.weight(1f).height(46.dp).testTag("sheet_uninstall_old_app_button"),
+          ) {
+            Text("Uninstall Old App", color = AmberTrial, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+          }
+          OutlinedButton(
+            onClick = onOpenAppInfo,
+            border = BorderStroke(1.dp, SkyCyan.copy(alpha = 0.7f)),
+            modifier = Modifier.weight(1f).height(46.dp).testTag("sheet_app_info_button"),
+          ) {
+            Text("App Info", color = SkyCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+          }
+        }
+        if (sheet.latestRelease?.htmlUrl?.startsWith("https://") == true) {
+          OutlinedButton(
+            onClick = onOpenReleaseInBrowser,
+            border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.7f)),
+            modifier = Modifier.fillMaxWidth().height(44.dp).testTag("sheet_open_github_release_button"),
+          ) {
+            Text("Open GitHub Release Page", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+          }
+        }
+      }
     }
 
     if (needsUnknownSourcesPermission) {

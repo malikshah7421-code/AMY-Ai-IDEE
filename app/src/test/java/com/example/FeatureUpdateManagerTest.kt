@@ -9,7 +9,12 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class FeatureUpdateManagerTest {
   @Test
   fun `normalizes valid github repo inputs to owner slash repo`() {
@@ -113,5 +118,52 @@ class FeatureUpdateManagerTest {
         build = null,
       )
     assertEquals(listOf("Fixed voice update"), bullets)
+  }
+
+  @Test
+  fun `parses delta patch asset and sha metadata from github release json`() {
+    val baseSha = "11".repeat(32)
+    val apkSha = "22".repeat(32)
+    val patchSha = "33".repeat(32)
+    val json =
+      """
+      {
+        "tag_name": "debug-apk-build-19-1",
+        "name": "Debug APK Build #19",
+        "html_url": "https://github.com/malikshah7421-code/AMY-Ai-IDEE/releases/tag/debug-apk-build-19-1",
+        "body": "Automatically generated debug APK built by GitHub Actions.\n- Added smart delta updates\n- APK SHA-256: $apkSha\n- Signing: Signed with consistent project debug keystore\n- Delta Base Tag: debug-apk-build-18-1\n- Delta Base SHA-256: $baseSha\n- Delta Patch Asset: AMY-Ai-IDEE-delta-to-19.amypatch\n- Delta Patch Size: 2450000\n- Delta Patch SHA-256: $patchSha",
+        "assets": [
+          {
+            "name": "AMY-Ai-IDEE-debug-build-19.apk",
+            "size": 22500000,
+            "browser_download_url": "https://github.com/malikshah7421-code/AMY-Ai-IDEE/releases/download/debug-apk-build-19-1/AMY-Ai-IDEE-debug-build-19.apk"
+          },
+          {
+            "name": "AMY-Ai-IDEE-delta-to-19.amypatch",
+            "size": 2450000,
+            "browser_download_url": "https://github.com/malikshah7421-code/AMY-Ai-IDEE/releases/download/debug-apk-build-19-1/AMY-Ai-IDEE-delta-to-19.amypatch"
+          }
+        ]
+      }
+      """.trimIndent()
+
+    val parsed = FeatureUpdateManager.parseGithubLatestRelease(json)!!
+    assertEquals("AMY-Ai-IDEE-debug-build-19.apk", parsed.apkAssetName)
+    assertEquals(22500000L, parsed.apkSizeBytes)
+    assertEquals(apkSha, parsed.apkSha256)
+    assertEquals("AMY-Ai-IDEE-delta-to-19.amypatch", parsed.patchAssetName)
+    assertEquals(2450000L, parsed.patchSizeBytes)
+    assertEquals(baseSha, parsed.patchBaseSha256)
+    assertEquals(patchSha, parsed.patchSha256)
+
+    val bullets =
+      FeatureUpdateManager.buildChangelogBullets(
+        release = parsed,
+        pack = null,
+        hasPackUpdate = false,
+        commit = null,
+        build = null,
+      )
+    assertEquals(listOf("Added smart delta updates"), bullets)
   }
 }

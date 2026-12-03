@@ -21,7 +21,11 @@ sealed interface ApkInstallEvent {
 
   data object Succeeded : ApkInstallEvent
 
-  data class Failed(val status: Int, val message: String) : ApkInstallEvent
+  data class Failed(
+    val status: Int,
+    val message: String,
+    val isSignatureConflict: Boolean = false,
+  ) : ApkInstallEvent
 }
 
 class ApkInstallReceiver : BroadcastReceiver() {
@@ -57,11 +61,15 @@ class ApkInstallReceiver : BroadcastReceiver() {
         _installEvents.value = ApkInstallEvent.Failed(status, "Installation cancelled.")
       }
       else -> {
+        val signatureConflict =
+          status == PackageInstaller.STATUS_FAILURE_CONFLICT ||
+            message.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", ignoreCase = true) ||
+            message.contains("signatures do not match", ignoreCase = true)
         val detail =
           when {
+            signatureConflict ->
+              "Installed build has an older temporary signature. Uninstall the old app first, then install this new build from GitHub once — all future updates will install directly inside AMY AI."
             message.isNotBlank() -> message
-            status == PackageInstaller.STATUS_FAILURE_CONFLICT ->
-              "Installed app signature conflicts with this APK package."
             status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
               "This APK is incompatible with your device."
             status == PackageInstaller.STATUS_FAILURE_STORAGE ->
@@ -69,7 +77,7 @@ class ApkInstallReceiver : BroadcastReceiver() {
             else -> "Package installation failed (code $status)."
           }
         Log.w(TAG, "APK installation error ($status): $detail")
-        _installEvents.value = ApkInstallEvent.Failed(status, detail)
+        _installEvents.value = ApkInstallEvent.Failed(status, detail, isSignatureConflict = signatureConflict)
       }
     }
   }

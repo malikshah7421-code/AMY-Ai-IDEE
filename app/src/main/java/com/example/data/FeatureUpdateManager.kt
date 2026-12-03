@@ -33,6 +33,11 @@ data class GitHubReleaseInfo(
   val apkSizeBytes: Long = 0L,
   val publishedAt: String = "",
   val apkSha256: String = "",
+  val patchDownloadUrl: String = "",
+  val patchAssetName: String = "",
+  val patchSizeBytes: Long = 0L,
+  val patchBaseSha256: String = "",
+  val patchSha256: String = "",
 )
 
 data class GitHubCommitInfo(
@@ -273,8 +278,10 @@ object FeatureUpdateManager {
             !line.equals("What's Changed", ignoreCase = true) &&
             !line.startsWith("Full Changelog", ignoreCase = true) &&
             !line.startsWith("APK SHA-256:", ignoreCase = true) &&
+            !line.startsWith("Delta Base", ignoreCase = true) &&
+            !line.startsWith("Delta Patch", ignoreCase = true) &&
             !line.startsWith("GitHub Actions Run Attempt:", ignoreCase = true) &&
-            !line.startsWith("Signing: Signed only", ignoreCase = true) &&
+            !line.startsWith("Signing: Signed", ignoreCase = true) &&
             !line.startsWith("Purpose: Intended for testing", ignoreCase = true) &&
             !line.equals("Automatically generated debug APK built by GitHub Actions.", ignoreCase = true)
         }
@@ -424,19 +431,31 @@ object FeatureUpdateManager {
     var apkUrl = ""
     var apkName = ""
     var apkSize = 0L
+    var patchUrl = ""
+    var patchName = ""
+    var patchSize = 0L
     for (i in 0 until assets.length()) {
       val asset = assets.optJSONObject(i) ?: continue
       val name = asset.optString("name").trim()
       val dl = asset.optString("browser_download_url").trim()
-      if (name.endsWith(".apk", ignoreCase = true) && dl.startsWith("https://")) {
+      if (!dl.startsWith("https://")) continue
+      if (apkUrl.isEmpty() && name.endsWith(".apk", ignoreCase = true)) {
         apkName = name
         apkUrl = dl
         apkSize = asset.optLong("size", 0L).coerceAtLeast(0L)
-        break
+      } else if (patchUrl.isEmpty() && name.endsWith(".amypatch", ignoreCase = true)) {
+        patchName = name
+        patchUrl = dl
+        patchSize = asset.optLong("size", 0L).coerceAtLeast(0L)
       }
     }
-    val shaMatch = Regex("""sha-?256\s*[:=]\s*([A-Fa-f0-9]{64})""", RegexOption.IGNORE_CASE).find(notes)
+    val shaMatch = Regex("""APK\s+SHA-?256\s*[:=]\s*([A-Fa-f0-9]{64})""", RegexOption.IGNORE_CASE).find(notes)
+      ?: Regex("""sha-?256\s*[:=]\s*([A-Fa-f0-9]{64})""", RegexOption.IGNORE_CASE).find(notes)
     val apkSha256 = shaMatch?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+    val baseShaMatch = Regex("""Delta\s+Base\s+SHA-?256\s*[:=]\s*([A-Fa-f0-9]{64})""", RegexOption.IGNORE_CASE).find(notes)
+    val patchBaseSha256 = baseShaMatch?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+    val patchShaMatch = Regex("""Delta\s+Patch\s+SHA-?256\s*[:=]\s*([A-Fa-f0-9]{64})""", RegexOption.IGNORE_CASE).find(notes)
+    val patchSha256 = patchShaMatch?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
     return GitHubReleaseInfo(
       tagName = tag,
       title = title,
@@ -447,6 +466,11 @@ object FeatureUpdateManager {
       apkSizeBytes = apkSize,
       publishedAt = publishedAt,
       apkSha256 = apkSha256,
+      patchDownloadUrl = patchUrl,
+      patchAssetName = patchName,
+      patchSizeBytes = patchSize,
+      patchBaseSha256 = patchBaseSha256,
+      patchSha256 = patchSha256,
     )
   }
 

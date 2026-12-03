@@ -45,6 +45,7 @@ sealed interface ApkInstallLaunchResult {
 object ApkUpdateManager {
   private const val UPDATES_DIR = "apk_updates"
   private const val MAX_REDIRECTS = 6
+  @Volatile private var cachedInstalledSha256: String? = null
 
   fun getUpdatesDir(context: Context): File {
     return File(context.cacheDir, UPDATES_DIR).apply { mkdirs() }
@@ -54,6 +55,67 @@ object ApkUpdateManager {
     runCatching {
       getUpdatesDir(context).listFiles()?.forEach { it.delete() }
     }
+  }
+
+  fun getInstalledApkFile(context: Context): File? {
+    val path = context.applicationInfo?.sourceDir ?: return null
+    val file = File(path)
+    return if (file.exists() && file.isFile && file.canRead()) file else null
+  }
+
+  suspend fun getInstalledApkSha256(context: Context): String =
+    withContext(Dispatchers.IO) {
+      cachedInstalledSha256?.let { return@withContext it }
+      val baseFile = getInstalledApkFile(context) ?: return@withContext ""
+      val sha = runCatching { ApkDeltaPatcher.computeSha256Hex(baseFile) }.getOrDefault("")
+      if (sha.isNotEmpty()) {
+        cachedInstalledSha256 = sha
+      }
+      sha
+    }
+
+  suspend fun verifyFileSha256(file: File, expectedSha256: String): Boolean =
+    withContext(Dispatchers.IO) {
+      val cleanExpected = expectedSha256.trim().lowercase()
+      if (cleanExpected.isEmpty()) return@withContext true
+      if (!file.exists()) return@withContext false
+      ApkDeltaPatcher.computeSha256Hex(file).equals(cleanExpected, ignoreCase = true)
+    }
+
+  suspend fun applyDeltaPatch(
+    context: Context,
+    patchFile: File,
+    outputApkName: String,
+    expectedBaseSha256: String,
+    expectedTargetSha256: String,
+    onProgress: (percent: Int) -> Unit,
+  ): File {
+    val baseFile =
+      getInstalledApkFile(context)
+        ?: throw IllegalStateException("Installed base APK is not accessible for delta patching.")
+    val safeName =
+      outputApkName
+        .trim()
+        .ifBlank { "amy-ai-patched.apk" }
+        .replace(Regex("""[^A-Za-z0-9._-]"""), "_")
+    val outputFile = File(getUpdatesDir(context), safeName)
+    return ApkDeltaPatcher.applyPatch(
+      baseFile = baseFile,
+      patchFile = patchFile,
+      outputFile = outputFile,
+      expectedBaseSha256 = expectedBaseSha256,
+      expectedTargetSha256 = expectedTargetSha256,
+      onProgress = onProgress,
+    )
+  }
+
+  fun isSignatureConflictMessage(message: String?): Boolean {
+    if (message.isNullOrBlank()) return false
+    return message.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE", ignoreCase = true) ||
+      message.contains("signatures do not match", ignoreCase = true) ||
+      message.contains("signature conflicts", ignoreCase = true) ||
+      message.contains("different signing key", ignoreCase = true) ||
+      message.contains("older temporary signature", ignoreCase = true)
   }
 
   suspend fun downloadApk(
@@ -269,7 +331,7 @@ object ApkUpdateManager {
         if (signingMatch) {
           "Verified APK v$verName ($verCode) • SHA-256 ${actualSha256.take(12)}…"
         } else {
-          "APK v$verName ($verCode) uses a different signing key than the installed build (uninstall old build first if Android blocks update)."
+          "Signing key mismatch: your installed build was signed with an older temporary key. Uninstall the old app first, then install this new build from GitHub once — all future updates will install directly inside AMY AI."
         }
 
       ApkVerificationResult(
@@ -297,6 +359,32 @@ object ApkUpdateManager {
         Intent(Settings.ACTION_SECURITY_SETTINGS)
       }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     context.startActivity(intent)
+  }
+
+  fun openUninstallAppPrompt(context: Context) {
+    val uninstallIntent =
+      Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}"))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val launched = runCatching { context.startActivity(uninstallIntent) }.isSuccess
+    if (!launched) {
+      openAppInfoSettings(context)
+    }
+  }
+
+  fun openAppInfoSettings(context: Context) {
+    val intent =
+      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { context.startActivity(intent) }
+  }
+
+  fun openUrlInBrowser(context: Context, url: String) {
+    val clean = url.trim()
+    if (!clean.startsWith("https://")) return
+    val intent =
+      Intent(Intent.ACTION_VIEW, Uri.parse(clean))
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { context.startActivity(intent) }
   }
 
   suspend fun installVerifiedApk(

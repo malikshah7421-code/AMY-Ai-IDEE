@@ -93,6 +93,9 @@ data class UpdateSheetData(
   val latestCommit: GitHubCommitInfo? = null,
   val latestBuild: GitHubWorkflowBuildInfo? = null,
   val repoSlug: String = "",
+  val isDeltaUpdate: Boolean = false,
+  val deltaDownloadBytes: Long = 0L,
+  val fullApkSizeBytes: Long = 0L,
 )
 
 data class AvailableUpdateSummary(
@@ -121,6 +124,7 @@ sealed interface AppUpdateUiState {
     val verification: ApkVerificationResult? = null,
     val installerMessage: String? = null,
     val needsUnknownSourcesPermission: Boolean = false,
+    val hasSignatureConflict: Boolean = false,
   ) : AppUpdateUiState
 
   data class UpToDate(
@@ -128,7 +132,11 @@ sealed interface AppUpdateUiState {
     val justInstalled: Boolean = false,
   ) : AppUpdateUiState
 
-  data class Error(val message: String) : AppUpdateUiState
+  data class Error(
+    val message: String,
+    val hasSignatureConflict: Boolean = false,
+    val releaseHtmlUrl: String = "",
+  ) : AppUpdateUiState
 }
 
 class AssistantViewModel(application: Application) : AndroidViewModel(application) {
@@ -339,10 +347,21 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
               )
           }
           is ApkInstallEvent.Failed -> {
+            val conflict =
+              evt.isSignatureConflict || ApkUpdateManager.isSignatureConflictMessage(evt.message)
             if (current is AppUpdateUiState.ReadyToInstall) {
-              _appUpdateState.value = current.copy(installerMessage = evt.message)
+              _appUpdateState.value =
+                current.copy(
+                  installerMessage = evt.message,
+                  hasSignatureConflict = conflict || current.hasSignatureConflict,
+                )
             } else {
-              _appUpdateState.value = AppUpdateUiState.Error(evt.message)
+              _appUpdateState.value =
+                AppUpdateUiState.Error(
+                  message = evt.message,
+                  hasSignatureConflict = conflict,
+                  releaseHtmlUrl = _availableUpdateSummary.value?.sheet?.latestRelease?.htmlUrl.orEmpty(),
+                )
             }
           }
           is ApkInstallEvent.Idle -> Unit
@@ -1571,6 +1590,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     prefs: AssistantPreferences,
     checked: com.example.data.UpdateCheckResult,
     existingTriggers: Set<String>,
+    installedApkSha256: String,
   ): AvailableUpdateSummary? {
     val pack = checked.packOutcome
     val currentPackVersion = prefs.featurePackVersion
@@ -1613,6 +1633,15 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       return null
     }
 
+    val isDeltaUpdate =
+      isNewerRelease &&
+        release != null &&
+        release.patchDownloadUrl.startsWith("https://") &&
+        release.patchSizeBytes > 0L &&
+        release.patchBaseSha256.isNotBlank() &&
+        installedApkSha256.isNotBlank() &&
+        release.patchBaseSha256.equals(installedApkSha256, ignoreCase = true)
+
     val currentLabel =
       when {
         isNewerRelease -> installedName
@@ -1626,10 +1655,16 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         build != null -> "1.0.${build.runNumber}"
         else -> commit?.shortSha ?: "Latest"
       }
+    val fullApkBytes = if (isNewerRelease) release?.apkSizeBytes ?: 0L else 0L
+    val deltaBytes = if (isDeltaUpdate) release.patchSizeBytes else 0L
     val sizeLabel =
       when {
-        isNewerRelease && (release?.apkSizeBytes ?: 0L) > 0L ->
-          "%.1f MB".format(release!!.apkSizeBytes / (1024f * 1024f))
+        isDeltaUpdate && fullApkBytes > 0L ->
+          "Delta %.1f MB (full %.1f MB)".format(deltaBytes / (1024f * 1024f), fullApkBytes / (1024f * 1024f))
+        isDeltaUpdate ->
+          "Delta %.1f MB".format(deltaBytes / (1024f * 1024f))
+        isNewerRelease && fullApkBytes > 0L ->
+          "%.1f MB".format(fullApkBytes / (1024f * 1024f))
         hasPackUpdate -> "Feature Pack v${pack.version}"
         else -> ""
       }
@@ -1653,6 +1688,9 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         latestCommit = commit,
         latestBuild = build,
         repoSlug = prefs.githubRepoSlug,
+        isDeltaUpdate = isDeltaUpdate,
+        deltaDownloadBytes = deltaBytes,
+        fullApkSizeBytes = fullApkBytes,
       )
     return AvailableUpdateSummary(
       sheet = sheet,
@@ -1676,7 +1714,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
           if (outcome.isSuccess) {
             val existingTriggers =
               repository.observeRoutines().first().map { it.triggerPhrase.lowercase() }.toSet()
-            val summary = evaluateRemoteUpdate(prefs, outcome.getOrThrow(), existingTriggers)
+            val installedSha = ApkUpdateManager.getInstalledApkSha256(appContext)
+            val summary = evaluateRemoteUpdate(prefs, outcome.getOrThrow(), existingTriggers, installedSha)
             _availableUpdateSummary.value = summary
             if (summary != null && !summary.buildInProgress) {
               _statusBanner.value = "New AMY AI update v${summary.sheet.targetVersionLabel} is ready in Settings."
@@ -1704,7 +1743,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       if (outcome.isSuccess) {
         val existingTriggers =
           repository.observeRoutines().first().map { it.triggerPhrase.lowercase() }.toSet()
-        val summary = evaluateRemoteUpdate(prefs, outcome.getOrThrow(), existingTriggers)
+        val installedSha = ApkUpdateManager.getInstalledApkSha256(appContext)
+        val summary = evaluateRemoteUpdate(prefs, outcome.getOrThrow(), existingTriggers, installedSha)
         _availableUpdateSummary.value = summary
         if (summary != null && summary.buildInProgress) {
           schedulePendingBuildPoll()
@@ -1739,7 +1779,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         val checked = outcome.getOrThrow()
         val existingTriggers =
           repository.observeRoutines().first().map { it.triggerPhrase.lowercase() }.toSet()
-        val summary = evaluateRemoteUpdate(prefs, checked, existingTriggers)
+        val installedSha = ApkUpdateManager.getInstalledApkSha256(appContext)
+        val summary = evaluateRemoteUpdate(prefs, checked, existingTriggers, installedSha)
         _availableUpdateSummary.value = summary
 
         if (summary != null && !summary.buildInProgress) {
@@ -1809,30 +1850,103 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
           val apkUrl = sheet.latestRelease?.apkDownloadUrl.orEmpty()
           if (apkUrl.startsWith("https://")) {
             val release = sheet.latestRelease!!
-            _appUpdateState.value =
-              AppUpdateUiState.Updating(
-                sheet = sheet,
-                progress = 0,
-                downloadedBytes = 0L,
-                totalBytes = release.apkSizeBytes,
-                statusLabel = "Downloading update...",
-              )
-            val downloadedFile =
-              ApkUpdateManager.downloadApk(
-                context = appContext,
-                apkUrl = apkUrl,
-                fileName = release.apkAssetName.ifBlank { "amy-ai-${release.tagName}.apk" },
-                expectedSizeBytes = release.apkSizeBytes,
-              ) { downloaded, total, pct ->
+            val targetFileName = release.apkAssetName.ifBlank { "amy-ai-${release.tagName}.apk" }
+            var downloadedFile: java.io.File? = null
+
+            if (sheet.isDeltaUpdate && release.patchDownloadUrl.startsWith("https://")) {
+              var patchFile: java.io.File? = null
+              try {
                 _appUpdateState.value =
                   AppUpdateUiState.Updating(
                     sheet = sheet,
-                    progress = pct,
-                    downloadedBytes = downloaded,
-                    totalBytes = total,
-                    statusLabel = "Downloading update...",
+                    progress = 0,
+                    downloadedBytes = 0L,
+                    totalBytes = release.patchSizeBytes,
+                    statusLabel = "Downloading delta patch...",
                   )
+                patchFile =
+                  ApkUpdateManager.downloadApk(
+                    context = appContext,
+                    apkUrl = release.patchDownloadUrl,
+                    fileName = release.patchAssetName.ifBlank { "amy-ai-${release.tagName}.amypatch" },
+                    expectedSizeBytes = release.patchSizeBytes,
+                  ) { downloaded, total, pct ->
+                    _appUpdateState.value =
+                      AppUpdateUiState.Updating(
+                        sheet = sheet,
+                        progress = pct,
+                        downloadedBytes = downloaded,
+                        totalBytes = total,
+                        statusLabel = "Downloading delta patch...",
+                      )
+                  }
+                val patchHashOk = ApkUpdateManager.verifyFileSha256(patchFile, release.patchSha256)
+                require(patchHashOk) { "Delta patch checksum mismatch." }
+
+                _appUpdateState.value =
+                  AppUpdateUiState.Updating(
+                    sheet = sheet,
+                    progress = 0,
+                    downloadedBytes = patchFile.length(),
+                    totalBytes = patchFile.length(),
+                    statusLabel = "Applying delta patch...",
+                  )
+                val downloadedPatch = patchFile
+                downloadedFile =
+                  ApkUpdateManager.applyDeltaPatch(
+                    context = appContext,
+                    patchFile = downloadedPatch,
+                    outputApkName = targetFileName,
+                    expectedBaseSha256 = release.patchBaseSha256,
+                    expectedTargetSha256 = release.apkSha256,
+                  ) { patchPct ->
+                    _appUpdateState.value =
+                      AppUpdateUiState.Updating(
+                        sheet = sheet,
+                        progress = patchPct,
+                        downloadedBytes = downloadedPatch.length(),
+                        totalBytes = downloadedPatch.length(),
+                        statusLabel = "Building updated APK from delta...",
+                      )
+                  }
+                patchFile.delete()
+              } catch (e: CancellationException) {
+                patchFile?.delete()
+                throw e
+              } catch (deltaErr: Throwable) {
+                patchFile?.delete()
+                downloadedFile?.delete()
+                downloadedFile = null
+                Log.w(TAG, "Delta patch failed, falling back to full APK: ${deltaErr.message}")
               }
+            }
+
+            if (downloadedFile == null) {
+              _appUpdateState.value =
+                AppUpdateUiState.Updating(
+                  sheet = sheet,
+                  progress = 0,
+                  downloadedBytes = 0L,
+                  totalBytes = release.apkSizeBytes,
+                  statusLabel = "Downloading update...",
+                )
+              downloadedFile =
+                ApkUpdateManager.downloadApk(
+                  context = appContext,
+                  apkUrl = apkUrl,
+                  fileName = targetFileName,
+                  expectedSizeBytes = release.apkSizeBytes,
+                ) { downloaded, total, pct ->
+                  _appUpdateState.value =
+                    AppUpdateUiState.Updating(
+                      sheet = sheet,
+                      progress = pct,
+                      downloadedBytes = downloaded,
+                      totalBytes = total,
+                      statusLabel = "Downloading update...",
+                    )
+                }
+            }
 
             _appUpdateState.value =
               AppUpdateUiState.Updating(
@@ -1853,6 +1967,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 sheet = sheet,
                 verification = verification,
                 installerMessage = verification.statusMessage,
+                hasSignatureConflict = !verification.signingMatch,
               )
           } else if (sheet.hasPackUpdate && pack != null) {
             _availableUpdateSummary.value = null
@@ -1911,7 +2026,12 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         is ApkInstallLaunchResult.Error -> {
-          _appUpdateState.value = current.copy(installerMessage = launch.message)
+          _appUpdateState.value =
+            current.copy(
+              installerMessage = launch.message,
+              hasSignatureConflict =
+                current.hasSignatureConflict || ApkUpdateManager.isSignatureConflictMessage(launch.message),
+            )
         }
       }
     }
@@ -1937,6 +2057,28 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   fun openUnknownSourcesPermission() {
     awaitingUnknownAppsPermission = true
     ApkUpdateManager.openUnknownAppSourcesSettings(appContext)
+  }
+
+  fun uninstallOldAppForUpdate() {
+    ApkUpdateManager.openUninstallAppPrompt(appContext)
+  }
+
+  fun openAppInfoForUpdate() {
+    ApkUpdateManager.openAppInfoSettings(appContext)
+  }
+
+  fun openReleasePageForUpdate(url: String = "") {
+    val target =
+      url.ifBlank {
+        val current = _appUpdateState.value
+        when (current) {
+          is AppUpdateUiState.ReadyToInstall -> current.sheet.latestRelease?.htmlUrl.orEmpty()
+          is AppUpdateUiState.UpdateAvailable -> current.sheet.latestRelease?.htmlUrl.orEmpty()
+          is AppUpdateUiState.Error -> current.releaseHtmlUrl
+          else -> _availableUpdateSummary.value?.sheet?.latestRelease?.htmlUrl.orEmpty()
+        }
+      }
+    ApkUpdateManager.openUrlInBrowser(appContext, target)
   }
 
   fun completeReadyInstall() {
