@@ -276,11 +276,18 @@ class AgentTaskEngine(
             null
           }
         val screenText = snapshot?.toPromptText() ?: "Unable to inspect current window."
+        val activePkg = snapshot?.packageName.orEmpty()
+        val appsForPrompt =
+          if (step == 1 || activePkg.isBlank() || activePkg == context.packageName || activePkg.contains("launcher", ignoreCase = true)) {
+            installedApps
+          } else {
+            "(Target app active: $activePkg)"
+          }
         try {
           val decision =
             aiService.planNextAgentStep(
               userGoal = activeGoal,
-              installedAppsSummary = installedApps,
+              installedAppsSummary = appsForPrompt,
               screenSummary = screenText,
               stepHistory = history,
               stepNumber = step,
@@ -331,9 +338,9 @@ class AgentTaskEngine(
 
           // Give newly launched apps / URLs time to open and render their foreground window cleanly
           if (decision.actionType == "OPEN_APP" || decision.actionType == "OPEN_URL") {
-            waitForForegroundTransition(svc, prevPackage, maxWaitMs = 1500L)
+            waitForForegroundTransition(svc, prevPackage, maxWaitMs = 1200L)
           } else {
-            delay(320L)
+            delay(220L)
           }
         } finally {
           screenBitmap?.recycle()

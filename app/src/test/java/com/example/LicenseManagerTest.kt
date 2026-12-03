@@ -29,16 +29,18 @@ class LicenseManagerTest {
   }
 
   @Test
-  fun `free trial lasts 24 hours and expires afterwards`() {
+  fun `free trial lasts 1 hour and expires afterwards`() {
     val startMs = 1_000_000L
     val prefs = AssistantPreferences(deviceUid = "DEV-12AB-34CD-56EF", trialStartedAtMs = startMs)
 
-    val activeAt23h = LicenseManager.evaluateStatus(prefs, nowMs = startMs + 23L * 3600_000L)
-    assertTrue(activeAt23h.isTrialActive)
+    val activeAt59m = LicenseManager.evaluateStatus(prefs, nowMs = startMs + 59L * 60_000L)
+    assertTrue(activeAt59m.isTrialActive)
 
-    val expiredAt24h = LicenseManager.evaluateStatus(prefs, nowMs = startMs + 24L * 3600_000L + 1_000L)
-    assertFalse(expiredAt24h.isTrialActive)
-    assertTrue(expiredAt24h.bannerText.contains("Expired"))
+    val expiredAt1h = LicenseManager.evaluateStatus(prefs, nowMs = startMs + 60L * 60_000L + 1_000L)
+    assertFalse(expiredAt1h.isTrialActive)
+    assertTrue(expiredAt1h.bannerText.contains("Expired"))
+    assertTrue(LicenseManager.SUPPORT_WHATSAPP_NUMBER == "03462455545")
+    assertTrue(LicenseManager.SUPPORT_EMAIL == "aneesmalik1172@gmail.com")
   }
 
   @Test

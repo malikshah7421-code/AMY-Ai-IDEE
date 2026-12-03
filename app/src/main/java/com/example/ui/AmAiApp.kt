@@ -3,7 +3,11 @@ package com.example.ui
 import android.Manifest
 import android.app.Activity
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -33,10 +37,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MenuBook
@@ -49,6 +57,7 @@ import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -62,6 +71,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -93,6 +105,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.domain.LicenseManager
+import com.example.domain.LicenseUiStatus
 import com.example.service.ApkInstallEvent
 import com.example.service.CapturedNotification
 import com.example.ui.components.AmAiBrandBadge
@@ -109,6 +123,7 @@ import com.example.ui.theme.AmberTrial
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.EmeraldAccent
+import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.NeonPurple
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianOutline
@@ -159,7 +174,8 @@ fun AmAiApp(
   val usingGoogleTts by vm.usingGoogleTts.collectAsStateWithLifecycle()
   val voiceEngineStatus by vm.voiceEngineStatus.collectAsStateWithLifecycle()
   val agentTaskState by vm.agentTaskState.collectAsStateWithLifecycle()
-  val voiceFallbackPrompt by vm.voiceFallbackPrompt.collectAsStateWithLifecycle()
+  val licenseStatus by vm.licenseStatus.collectAsStateWithLifecycle()
+  val showLicensePopup by vm.showLicensePopup.collectAsStateWithLifecycle()
   val partialTranscript by vm.partialTranscript.collectAsStateWithLifecycle()
   val capturedNotifications by vm.capturedNotifications.collectAsStateWithLifecycle()
   val streamingReply by vm.streamingReply.collectAsStateWithLifecycle()
@@ -470,14 +486,11 @@ fun AmAiApp(
               onNavigateToRoutines = { navigateTo(AppDestination.ROUTINES) },
               onNavigateToStudy = { navigateTo(AppDestination.STUDY) },
               agentTaskState = agentTaskState,
-              voiceFallbackPrompt = voiceFallbackPrompt,
+              licenseStatus = licenseStatus,
+              onOpenLicenseDialog = vm::openLicensePopup,
               onConfirmPendingAction = vm::confirmPendingAction,
               onCancelPendingAction = vm::cancelPendingAction,
               onStopAgentTask = vm::stopAgentTask,
-              onApproveDeviceVoice = vm::approveTemporaryDeviceVoice,
-              onRetryElevenLabs = vm::retryElevenLabsVoice,
-              onOpenVoiceSettings = { navigateTo(AppDestination.SETTINGS) },
-              onDismissFallbackPrompt = vm::dismissVoiceFallbackPrompt,
             )
 
           AppDestination.CHAT ->
@@ -585,6 +598,11 @@ fun AmAiApp(
               voiceEngineStatus = voiceEngineStatus,
               appUpdateState = appUpdateState,
               availableUpdateSummary = availableUpdateSummary,
+              licenseStatus = licenseStatus,
+              onActivateLicenseKey = vm::activateLicenseKey,
+              onVerifyAdminPasscode = vm::verifyAdminPasscode,
+              onGenerateLicenseKey = vm::generateLicenseKeyForDevice,
+              onDeleteCustomVoice = vm::deleteCustomVoiceConfig,
               onSaveIdentity = vm::updateIdentity,
               onVerifyAndSaveApiKey = vm::verifyAndSaveUserApiKey,
               onSaveElevenLabsSettings = vm::saveElevenLabsSettings,
@@ -642,6 +660,216 @@ fun AmAiApp(
       onDismiss = { showNotifDialog = false },
     )
   }
+
+  if (showLicensePopup) {
+    PremiumLicensePopupDialog(
+      deviceUid = prefs.deviceUid,
+      licenseStatus = licenseStatus,
+      onActivateKey = vm::activateLicenseKey,
+      onOpenSettings = {
+        vm.dismissLicensePopup()
+        navigateTo(AppDestination.SETTINGS)
+      },
+      onDismiss = vm::dismissLicensePopup,
+    )
+  }
+}
+
+@Composable
+private fun PremiumLicensePopupDialog(
+  deviceUid: String,
+  licenseStatus: LicenseUiStatus,
+  onActivateKey: (String, (Boolean, String) -> Unit) -> Unit,
+  onOpenSettings: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val context = LocalContext.current
+  val uidText = deviceUid.ifBlank { "Generating UID..." }
+  var keyInput by remember { mutableStateOf("") }
+  var feedback by remember { mutableStateOf<String?>(null) }
+  var feedbackOk by remember { mutableStateOf(false) }
+
+  val isUnlocked = licenseStatus.isLicensedActive || licenseStatus.isTrialActive
+  val accent =
+    when {
+      licenseStatus.isLicensedActive -> EmeraldAccent
+      licenseStatus.isTrialActive -> SkyCyan
+      else -> CrimsonAlert
+    }
+
+  AlertDialog(
+    onDismissRequest = { if (isUnlocked) onDismiss() },
+    containerColor = ObsidianSurface,
+    title = {
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(Icons.Filled.VpnKey, contentDescription = null, tint = accent, modifier = Modifier.size(22.dp))
+        Text(
+          text = if (isUnlocked) "AMY AI License & Trial" else "Premium License Required",
+          color = Color.White,
+          fontWeight = FontWeight.Bold,
+        )
+      }
+    },
+    text = {
+      Column(
+        modifier = Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = ObsidianBg,
+          border = BorderStroke(1.dp, accent.copy(alpha = 0.7f)),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(licenseStatus.bannerText, style = MaterialTheme.typography.titleSmall, color = accent, fontWeight = FontWeight.Bold)
+            Text(
+              text =
+                if (!isUnlocked) {
+                  "Your 1-hour free trial has ended. Purchase a Premium License Key via WhatsApp (${LicenseManager.SUPPORT_WHATSAPP_NUMBER}) or Email (${LicenseManager.SUPPORT_EMAIL}) and activate below."
+                } else {
+                  "Send your Device UID to purchase a premium key anytime."
+                },
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = ObsidianBg,
+          border = BorderStroke(1.dp, ObsidianOutline),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text("Device UID", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+              Text(uidText, style = MaterialTheme.typography.bodyMedium, color = SkyCyan, fontWeight = FontWeight.Bold)
+            }
+            OutlinedButton(
+              onClick = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("AMY AI Device UID", uidText))
+                feedbackOk = true
+                feedback = "Device UID copied!"
+              },
+              border = BorderStroke(1.dp, SkyCyan.copy(alpha = 0.6f)),
+              modifier = Modifier.testTag("popup_copy_uid_button"),
+            ) {
+              Icon(Icons.Filled.ContentCopy, contentDescription = "Copy UID", tint = SkyCyan, modifier = Modifier.size(15.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Copy", color = SkyCyan, fontSize = 12.sp)
+            }
+          }
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+          OutlinedTextField(
+            value = keyInput,
+            onValueChange = {
+              keyInput = it
+              feedback = null
+            },
+            label = { Text("License Key") },
+            placeholder = { Text("AM-XXXX-XXXX-XXXXXX") },
+            singleLine = true,
+            colors =
+              OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = NeonCyan,
+                unfocusedBorderColor = ObsidianOutline,
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+              ),
+            modifier = Modifier.weight(1f).testTag("popup_license_key_input"),
+          )
+          OutlinedButton(
+            onClick = {
+              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+              val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+              if (pasted.isNotEmpty()) keyInput = pasted
+            },
+            border = BorderStroke(1.dp, ObsidianOutline),
+          ) {
+            Icon(Icons.Filled.ContentPaste, contentDescription = "Paste License Key", tint = SkyCyan, modifier = Modifier.size(16.dp))
+          }
+        }
+
+        if (!feedback.isNullOrBlank()) {
+          Text(
+            text = feedback.orEmpty(),
+            style = MaterialTheme.typography.bodySmall,
+            color = if (feedbackOk) EmeraldAccent else CrimsonAlert,
+          )
+        }
+
+        Button(
+          onClick = {
+            onActivateKey(keyInput) { ok, msg ->
+              feedbackOk = ok
+              feedback = msg
+              if (ok) keyInput = ""
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+          modifier = Modifier.fillMaxWidth().height(48.dp).testTag("popup_activate_license_button"),
+        ) {
+          Text("Activate License Key", fontWeight = FontWeight.Bold)
+        }
+
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+          OutlinedButton(
+            onClick = {
+              val msg = Uri.encode("Assalam o Alaikum, I want to purchase AMY AI Premium License Key.\nMy Device UID: $uidText")
+              context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/${LicenseManager.SUPPORT_WHATSAPP_E164}?text=$msg")))
+            },
+            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.75f)),
+            modifier = Modifier.weight(1f).height(48.dp).testTag("popup_whatsapp_button"),
+          ) {
+            Icon(Icons.Filled.Call, contentDescription = "WhatsApp", tint = EmeraldAccent, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("WhatsApp", color = EmeraldAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+          }
+          OutlinedButton(
+            onClick = {
+              val emailIntent =
+                Intent(Intent.ACTION_SENDTO).apply {
+                  data = Uri.parse("mailto:${LicenseManager.SUPPORT_EMAIL}")
+                  putExtra(Intent.EXTRA_SUBJECT, "AMY AI Premium License Key Request")
+                  putExtra(
+                    Intent.EXTRA_TEXT,
+                    "Assalam o Alaikum,\n\nPlease issue a Premium License Key for AMY AI.\nDevice UID: $uidText\n",
+                  )
+                }
+              context.startActivity(emailIntent)
+            },
+            border = BorderStroke(1.dp, SkyCyan.copy(alpha = 0.75f)),
+            modifier = Modifier.weight(1f).height(48.dp).testTag("popup_email_button"),
+          ) {
+            Icon(Icons.Filled.Email, contentDescription = "Email", tint = SkyCyan, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Email", color = SkyCyan, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+          }
+        }
+      }
+    },
+    confirmButton = {
+      TextButton(onClick = onOpenSettings, modifier = Modifier.testTag("popup_open_settings_button")) {
+        Text("Settings / Admin", color = NeonPurple, fontWeight = FontWeight.SemiBold)
+      }
+    },
+    dismissButton = {
+      if (isUnlocked) {
+        TextButton(onClick = onDismiss) {
+          Text("Close", color = SkyCyan)
+        }
+      }
+    },
+  )
 }
 
 @Composable

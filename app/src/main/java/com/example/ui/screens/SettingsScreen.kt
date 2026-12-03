@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -29,18 +30,25 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.VpnKey
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -89,6 +97,9 @@ import com.example.data.PermissionStatusSnapshot
 import com.example.data.TtsVoiceStyle
 import com.example.data.VoiceLanguage
 import com.example.data.VoiceProvider
+import com.example.domain.LicenseDuration
+import com.example.domain.LicenseManager
+import com.example.domain.LicenseUiStatus
 import com.example.service.ActiveVoiceEngineMode
 import com.example.service.CloudVoiceService
 import com.example.service.VoiceEngineStatus
@@ -117,6 +128,11 @@ fun SettingsScreen(
   voiceEngineStatus: VoiceEngineStatus,
   appUpdateState: AppUpdateUiState,
   availableUpdateSummary: AvailableUpdateSummary? = null,
+  licenseStatus: LicenseUiStatus = LicenseManager.evaluateStatus(preferences),
+  onActivateLicenseKey: (String, (Boolean, String) -> Unit) -> Unit = { _, cb -> cb(false, "") },
+  onVerifyAdminPasscode: (String) -> Boolean = { false },
+  onGenerateLicenseKey: (String, LicenseDuration) -> String = { _, _ -> "" },
+  onDeleteCustomVoice: () -> Unit = {},
   onSaveIdentity: (String, String) -> Unit,
   onVerifyAndSaveApiKey: (String, (Boolean, String?) -> Unit) -> Unit,
   onSaveElevenLabsSettings: (String, Boolean, String, (Boolean, String) -> Unit) -> Unit,
@@ -165,14 +181,22 @@ fun SettingsScreen(
       else preferences.voiceProvider,
     )
   }
-  var customVoiceKeyInput by remember { mutableStateOf("") }
+  var customVoiceKeyInput by remember(preferences.customVoiceApiKey) { mutableStateOf(preferences.customVoiceApiKey) }
   var customVoiceIdInput by remember(preferences.customVoiceId) { mutableStateOf(preferences.customVoiceId) }
-  var showCustomVoicePanel by remember(preferences.voiceProvider) {
-    mutableStateOf(preferences.voiceProvider != VoiceProvider.LOCAL_DEFAULT)
-  }
   var voiceKeyBusy by remember { mutableStateOf(false) }
   var voiceKeyFeedback by remember { mutableStateOf<String?>(null) }
   var voiceKeySuccess by remember { mutableStateOf(false) }
+
+  var licenseKeyInput by remember { mutableStateOf("") }
+  var licenseFeedback by remember { mutableStateOf<String?>(null) }
+  var licenseFeedbackSuccess by remember { mutableStateOf(false) }
+  var adminPassDialogOpen by remember { mutableStateOf(false) }
+  var adminPassInput by remember { mutableStateOf("") }
+  var adminPassError by remember { mutableStateOf<String?>(null) }
+  var adminUnlocked by remember { mutableStateOf(false) }
+  var adminTargetUid by remember(preferences.deviceUid) { mutableStateOf(preferences.deviceUid) }
+  var adminSelectedDuration by remember { mutableStateOf(LicenseDuration.DAYS_30) }
+  var adminGeneratedKey by remember { mutableStateOf("") }
 
   var moodDialogOpen by remember { mutableStateOf(false) }
 
@@ -204,6 +228,317 @@ fun SettingsScreen(
       color = Color.White,
       fontWeight = FontWeight.Bold,
     )
+
+    SettingsSectionCard(title = "PREMIUM LICENSE & 1-HOUR FREE TRIAL") {
+      val licenseAccent =
+        when {
+          licenseStatus.isLicensedActive -> EmeraldAccent
+          licenseStatus.isTrialActive -> SkyCyan
+          else -> CrimsonAlert
+        }
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = ObsidianBg,
+        border = BorderStroke(1.dp, licenseAccent.copy(alpha = 0.7f)),
+        modifier = Modifier.fillMaxWidth().testTag("settings_license_status_card"),
+      ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Text(
+            text = licenseStatus.bannerText,
+            style = MaterialTheme.typography.titleSmall,
+            color = licenseAccent,
+            fontWeight = FontWeight.Bold,
+          )
+          Text(
+            text =
+              if (licenseStatus.isLicensedActive) "Full AI access unlocked on this device."
+              else if (licenseStatus.isTrialActive) "Every new user gets a 1-hour free trial. Purchase a key to continue after expiry."
+              else "1-hour trial expired. Activate a device-bound license key below or contact support.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+
+      val uidText = preferences.deviceUid.ifBlank { "Generating UID..." }
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = ObsidianBg,
+        border = BorderStroke(1.dp, ObsidianOutline),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text("Your Device UID", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(uidText, style = MaterialTheme.typography.titleSmall, color = SkyCyan, fontWeight = FontWeight.Bold)
+          }
+          OutlinedButton(
+            onClick = {
+              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+              cm?.setPrimaryClip(ClipData.newPlainText("AMY AI Device UID", uidText))
+              licenseFeedbackSuccess = true
+              licenseFeedback = "Device UID copied: $uidText"
+            },
+            border = BorderStroke(1.dp, SkyCyan.copy(alpha = 0.6f)),
+            modifier = Modifier.testTag("settings_copy_uid_button"),
+          ) {
+            Icon(Icons.Filled.ContentCopy, contentDescription = "Copy Device UID", tint = SkyCyan, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Copy UID", color = SkyCyan)
+          }
+        }
+      }
+
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+          value = licenseKeyInput,
+          onValueChange = {
+            licenseKeyInput = it
+            licenseFeedback = null
+          },
+          label = { Text("Enter Premium License Key") },
+          placeholder = { Text("AM-XXXX-XXXX-XXXXXX") },
+          singleLine = true,
+          colors =
+            OutlinedTextFieldDefaults.colors(
+              focusedBorderColor = NeonCyan,
+              unfocusedBorderColor = ObsidianOutline,
+              focusedTextColor = Color.White,
+              unfocusedTextColor = Color.White,
+            ),
+          modifier = Modifier.weight(1f).testTag("settings_license_key_input"),
+        )
+        OutlinedButton(
+          onClick = {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+            if (pasted.isNotEmpty()) {
+              licenseKeyInput = pasted
+              licenseFeedback = null
+            }
+          },
+          border = BorderStroke(1.dp, ObsidianOutline),
+          modifier = Modifier.testTag("settings_paste_license_button"),
+        ) {
+          Icon(Icons.Filled.ContentPaste, contentDescription = "Paste license key", tint = SkyCyan, modifier = Modifier.size(18.dp))
+        }
+      }
+
+      if (!licenseFeedback.isNullOrBlank()) {
+        Text(
+          text = licenseFeedback.orEmpty(),
+          style = MaterialTheme.typography.bodySmall,
+          color = if (licenseFeedbackSuccess) EmeraldAccent else CrimsonAlert,
+        )
+      }
+
+      Button(
+        onClick = {
+          onActivateLicenseKey(licenseKeyInput) { ok, msg ->
+            licenseFeedbackSuccess = ok
+            licenseFeedback = msg
+            if (ok) licenseKeyInput = ""
+          }
+        },
+        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_activate_license_button"),
+      ) {
+        Icon(Icons.Filled.VpnKey, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(8.dp))
+        Text("Activate License Key", fontWeight = FontWeight.Bold)
+      }
+
+      Text(
+        text = "Purchase Premium License Key (Send Device UID)",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(
+          onClick = {
+            val msg = Uri.encode("Assalam o Alaikum, I want to purchase AMY AI Premium License Key.\nMy Device UID: $uidText")
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/${LicenseManager.SUPPORT_WHATSAPP_E164}?text=$msg")))
+          },
+          border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.75f)),
+          modifier = Modifier.weight(1f).height(48.dp).testTag("settings_whatsapp_button"),
+        ) {
+          Icon(Icons.Filled.Call, contentDescription = "WhatsApp Support", tint = EmeraldAccent, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("WhatsApp", color = EmeraldAccent, fontWeight = FontWeight.SemiBold)
+        }
+        OutlinedButton(
+          onClick = {
+            val emailIntent =
+              Intent(Intent.ACTION_SENDTO).apply {
+                data = Uri.parse("mailto:${LicenseManager.SUPPORT_EMAIL}")
+                putExtra(Intent.EXTRA_SUBJECT, "AMY AI Premium License Key Request")
+                putExtra(
+                  Intent.EXTRA_TEXT,
+                  "Assalam o Alaikum,\n\nPlease issue a Premium License Key for my AMY AI app.\nDevice UID: $uidText\n",
+                )
+              }
+            context.startActivity(emailIntent)
+          },
+          border = BorderStroke(1.dp, SkyCyan.copy(alpha = 0.75f)),
+          modifier = Modifier.weight(1f).height(48.dp).testTag("settings_email_button"),
+        ) {
+          Icon(Icons.Filled.Email, contentDescription = "Email Support", tint = SkyCyan, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Email", color = SkyCyan, fontWeight = FontWeight.SemiBold)
+        }
+      }
+
+      OutlinedButton(
+        onClick = {
+          if (adminUnlocked) {
+            adminUnlocked = false
+          } else {
+            adminPassInput = ""
+            adminPassError = null
+            adminPassDialogOpen = true
+          }
+        },
+        border = BorderStroke(1.dp, NeonPurple.copy(alpha = 0.75f)),
+        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_admin_generator_button"),
+      ) {
+        Icon(Icons.Filled.Lock, contentDescription = null, tint = NeonPurple, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          text = if (adminUnlocked) "Lock Admin Key Generator" else "Admin Key Generator (Password Protected)",
+          color = NeonPurple,
+          fontWeight = FontWeight.SemiBold,
+        )
+      }
+
+      if (adminUnlocked) {
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = ObsidianBg,
+          border = BorderStroke(1.dp, NeonPurple.copy(alpha = 0.8f)),
+          modifier = Modifier.fillMaxWidth().testTag("settings_admin_generator_panel"),
+        ) {
+          Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+              text = "ADMIN PREMIUM KEY GENERATOR",
+              style = MaterialTheme.typography.labelMedium,
+              color = NeonPurple,
+              fontWeight = FontWeight.Bold,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+              OutlinedTextField(
+                value = adminTargetUid,
+                onValueChange = { adminTargetUid = it },
+                label = { Text("User Device UID") },
+                placeholder = { Text("DEV-XXXX-XXXX-XXXX") },
+                singleLine = true,
+                colors =
+                  OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = NeonPurple,
+                    unfocusedBorderColor = ObsidianOutline,
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                  ),
+                modifier = Modifier.weight(1f).testTag("admin_target_uid_input"),
+              )
+              OutlinedButton(
+                onClick = { adminTargetUid = preferences.deviceUid },
+                border = BorderStroke(1.dp, ObsidianOutline),
+              ) {
+                Text("My UID", color = SkyCyan, fontSize = 12.sp)
+              }
+            }
+
+            Text("Select License Duration", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FlowRow(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              LicenseDuration.entries.forEach { dur ->
+                val selected = adminSelectedDuration == dur
+                Surface(
+                  shape = RoundedCornerShape(12.dp),
+                  color = if (selected) NeonPurple.copy(alpha = 0.35f) else ObsidianSurface,
+                  border = BorderStroke(1.dp, if (selected) NeonPurple else ObsidianOutline),
+                  modifier = Modifier.clickable { adminSelectedDuration = dur },
+                ) {
+                  Text(
+                    text = dur.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                  )
+                }
+              }
+            }
+
+            Button(
+              enabled = adminTargetUid.trim().isNotEmpty(),
+              onClick = {
+                adminGeneratedKey = onGenerateLicenseKey(adminTargetUid, adminSelectedDuration)
+              },
+              colors = ButtonDefaults.buttonColors(containerColor = NeonPurple),
+              modifier = Modifier.fillMaxWidth().height(48.dp).testTag("admin_generate_key_button"),
+            ) {
+              Text("Generate License Key", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+
+            if (adminGeneratedKey.isNotBlank()) {
+              Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = ObsidianSurfaceElevated,
+                border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.7f)),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Text(
+                    text = "Generated (${adminSelectedDuration.label}):",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = EmeraldAccent,
+                  )
+                  Text(
+                    text = adminGeneratedKey,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                  )
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                      onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("AMY AI License Key", adminGeneratedKey))
+                        licenseFeedbackSuccess = true
+                        licenseFeedback = "Generated key copied to clipboard."
+                      },
+                      border = BorderStroke(1.dp, SkyCyan),
+                      modifier = Modifier.weight(1f),
+                    ) {
+                      Text("Copy", color = SkyCyan)
+                    }
+                    OutlinedButton(
+                      onClick = {
+                        onActivateLicenseKey(adminGeneratedKey) { ok, msg ->
+                          licenseFeedbackSuccess = ok
+                          licenseFeedback = msg
+                        }
+                      },
+                      border = BorderStroke(1.dp, EmeraldAccent),
+                      modifier = Modifier.weight(1f),
+                    ) {
+                      Text("Activate", color = EmeraldAccent)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
 
     SettingsSectionCard(title = "BACKGROUND & HANDS-FREE VOICE") {
       SettingsToggleRow(
@@ -335,101 +670,86 @@ fun SettingsScreen(
         }
       }
 
-      if (preferences.voiceProvider != VoiceProvider.LOCAL_DEFAULT) {
-        OutlinedButton(
-          onClick = {
-            onRevertToDefaultVoice()
-            voiceKeySuccess = true
-            voiceKeyFeedback = "Switched back to Default Realistic Voice."
-          },
-          border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.7f)),
-          modifier = Modifier.fillMaxWidth().testTag("settings_use_default_voice_button"),
-        ) {
-          Text("Use Default Realistic Voice (Recommended)", color = EmeraldAccent)
-        }
-      }
+      val hasSavedCustomVoice =
+        preferences.voiceProvider != VoiceProvider.LOCAL_DEFAULT ||
+          preferences.customVoiceApiKey.isNotBlank() ||
+          preferences.customVoiceId.isNotBlank()
 
-      Row(
-        modifier =
-          Modifier
-            .fillMaxWidth()
-            .clickable { showCustomVoicePanel = !showCustomVoicePanel }
-            .padding(top = 2.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+      Text(
+        text = "Custom Voice AI (Optional — Default Realistic Voice is used if empty)",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+
+      FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        Text("Optional Custom Cloud Voice (API Key + Voice ID)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(if (showCustomVoicePanel) "Hide" else "Configure", style = MaterialTheme.typography.labelSmall, color = SkyCyan)
-      }
-
-      if (showCustomVoicePanel) {
-        FlowRow(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          listOf(VoiceProvider.ELEVENLABS, VoiceProvider.OPENAI_TTS, VoiceProvider.GOOGLE_CLOUD_TTS).forEach { provider ->
-            val selected = selectedCustomProvider == provider
-            Surface(
-              shape = RoundedCornerShape(14.dp),
-              color = if (selected) ElectricBlue else ObsidianBg,
-              border = BorderStroke(1.dp, if (selected) NeonCyan else ObsidianOutline),
-              modifier = Modifier.clickable {
-                selectedCustomProvider = provider
-                voiceKeyFeedback = null
-              },
-            ) {
-              Text(
-                text = provider.label,
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-              )
-            }
-          }
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-          OutlinedTextField(
-            value = customVoiceKeyInput,
-            onValueChange = {
-              customVoiceKeyInput = it
+        listOf(VoiceProvider.ELEVENLABS, VoiceProvider.OPENAI_TTS, VoiceProvider.GOOGLE_CLOUD_TTS).forEach { provider ->
+          val selected = selectedCustomProvider == provider
+          Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = if (selected) ElectricBlue else ObsidianBg,
+            border = BorderStroke(1.dp, if (selected) NeonCyan else ObsidianOutline),
+            modifier = Modifier.clickable {
+              selectedCustomProvider = provider
               voiceKeyFeedback = null
             },
-            label = { Text("${selectedCustomProvider.label} API Key") },
-            placeholder = { Text("Paste ${selectedCustomProvider.label} API key") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            colors =
-              OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = NeonCyan,
-                unfocusedBorderColor = ObsidianOutline,
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-              ),
-            modifier = Modifier.weight(1f).testTag("settings_custom_voice_key_input"),
-          )
-          OutlinedButton(
-            onClick = {
-              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-              val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-              if (pasted.isNotEmpty()) {
-                customVoiceKeyInput = pasted
-              }
-            },
-            border = BorderStroke(1.dp, ObsidianOutline),
-            modifier = Modifier.testTag("settings_custom_voice_key_paste"),
           ) {
-            Icon(Icons.Filled.ContentPaste, contentDescription = "Paste voice API key", tint = SkyCyan, modifier = Modifier.size(18.dp))
+            Text(
+              text = provider.label,
+              style = MaterialTheme.typography.labelMedium,
+              color = Color.White,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            )
           }
         }
+      }
 
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+          value = customVoiceKeyInput,
+          onValueChange = {
+            customVoiceKeyInput = it
+            voiceKeyFeedback = null
+          },
+          label = { Text("${selectedCustomProvider.label} API Key") },
+          placeholder = { Text("Paste ${selectedCustomProvider.label} API key") },
+          singleLine = true,
+          visualTransformation = PasswordVisualTransformation(),
+          colors =
+            OutlinedTextFieldDefaults.colors(
+              focusedBorderColor = NeonCyan,
+              unfocusedBorderColor = ObsidianOutline,
+              focusedTextColor = Color.White,
+              unfocusedTextColor = Color.White,
+            ),
+          modifier = Modifier.weight(1f).testTag("settings_custom_voice_key_input"),
+        )
+        OutlinedButton(
+          onClick = {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+            if (pasted.isNotEmpty()) {
+              customVoiceKeyInput = pasted
+            }
+          },
+          border = BorderStroke(1.dp, ObsidianOutline),
+          modifier = Modifier.testTag("settings_custom_voice_key_paste"),
+        ) {
+          Icon(Icons.Filled.ContentPaste, contentDescription = "Paste voice API key", tint = SkyCyan, modifier = Modifier.size(18.dp))
+        }
+      }
+
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(
           value = customVoiceIdInput,
           onValueChange = {
             customVoiceIdInput = it
             voiceKeyFeedback = null
           },
-          label = { Text("Voice ID / Voice Name (Optional)") },
+          label = { Text("Voice ID / Voice UID") },
           placeholder = {
             Text(
               when (selectedCustomProvider) {
@@ -447,57 +767,80 @@ fun SettingsScreen(
               focusedTextColor = Color.White,
               unfocusedTextColor = Color.White,
             ),
-          modifier = Modifier.fillMaxWidth().testTag("settings_custom_voice_id_input"),
+          modifier = Modifier.weight(1f).testTag("settings_custom_voice_id_input"),
         )
-
-        if (!voiceKeyFeedback.isNullOrBlank()) {
-          Text(
-            text = voiceKeyFeedback.orEmpty(),
-            style = MaterialTheme.typography.bodySmall,
-            color = if (voiceKeySuccess) EmeraldAccent else CrimsonAlert,
-          )
-        }
-
-        Button(
-          enabled = !voiceKeyBusy && customVoiceKeyInput.isNotBlank(),
+        OutlinedButton(
           onClick = {
-            voiceKeyBusy = true
-            voiceKeyFeedback = "Verifying ${selectedCustomProvider.label}…"
-            if (selectedCustomProvider == VoiceProvider.ELEVENLABS) {
-              onSaveElevenLabsSettings(
-                customVoiceKeyInput,
-                customVoiceIdInput.isNotBlank(),
-                customVoiceIdInput,
-              ) { ok, msg ->
-                voiceKeyBusy = false
-                voiceKeySuccess = ok
-                voiceKeyFeedback = msg
-                if (ok) customVoiceKeyInput = ""
-              }
-            } else {
-              onConfirmCustomVoiceKey(selectedCustomProvider, customVoiceKeyInput, customVoiceIdInput) { ok, msg ->
-                voiceKeyBusy = false
-                voiceKeySuccess = ok
-                voiceKeyFeedback = msg
-                if (ok) customVoiceKeyInput = ""
-              }
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+            if (pasted.isNotEmpty()) {
+              customVoiceIdInput = pasted
             }
           },
-          colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
-          modifier = Modifier.fillMaxWidth().testTag("settings_confirm_voice_key_button"),
+          border = BorderStroke(1.dp, ObsidianOutline),
+          modifier = Modifier.testTag("settings_custom_voice_id_paste"),
         ) {
-          if (voiceKeyBusy) {
-            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-          } else {
-            Text("Verify & Activate ${selectedCustomProvider.label}")
-          }
+          Icon(Icons.Filled.ContentPaste, contentDescription = "Paste Voice ID", tint = SkyCyan, modifier = Modifier.size(18.dp))
         }
-      } else if (!voiceKeyFeedback.isNullOrBlank()) {
+      }
+
+      if (!voiceKeyFeedback.isNullOrBlank()) {
         Text(
           text = voiceKeyFeedback.orEmpty(),
           style = MaterialTheme.typography.bodySmall,
           color = if (voiceKeySuccess) EmeraldAccent else CrimsonAlert,
         )
+      }
+
+      Button(
+        enabled = !voiceKeyBusy && customVoiceKeyInput.isNotBlank(),
+        onClick = {
+          voiceKeyBusy = true
+          voiceKeyFeedback = "Verifying ${selectedCustomProvider.label}…"
+          if (selectedCustomProvider == VoiceProvider.ELEVENLABS) {
+            onSaveElevenLabsSettings(
+              customVoiceKeyInput,
+              customVoiceIdInput.isNotBlank(),
+              customVoiceIdInput,
+            ) { ok, msg ->
+              voiceKeyBusy = false
+              voiceKeySuccess = ok
+              voiceKeyFeedback = msg
+            }
+          } else {
+            onConfirmCustomVoiceKey(selectedCustomProvider, customVoiceKeyInput, customVoiceIdInput) { ok, msg ->
+              voiceKeyBusy = false
+              voiceKeySuccess = ok
+              voiceKeyFeedback = msg
+            }
+          }
+        },
+        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_confirm_voice_key_button"),
+      ) {
+        if (voiceKeyBusy) {
+          CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+        } else {
+          Text("Verify & Activate ${selectedCustomProvider.label}")
+        }
+      }
+
+      if (hasSavedCustomVoice || customVoiceKeyInput.isNotBlank() || customVoiceIdInput.isNotBlank()) {
+        OutlinedButton(
+          onClick = {
+            customVoiceKeyInput = ""
+            customVoiceIdInput = ""
+            onDeleteCustomVoice()
+            voiceKeySuccess = true
+            voiceKeyFeedback = "Voice ID & API Key deleted. Default Realistic Voice is now active."
+          },
+          border = BorderStroke(1.dp, CrimsonAlert.copy(alpha = 0.8f)),
+          modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_delete_custom_voice_button"),
+        ) {
+          Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete Voice Key & ID", tint = CrimsonAlert, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(8.dp))
+          Text("Delete Voice ID & API Key (Use Default Voice)", color = CrimsonAlert, fontWeight = FontWeight.SemiBold)
+        }
       }
     }
 
@@ -1112,6 +1455,66 @@ fun SettingsScreen(
         moodDialogOpen = false
       },
       onDismiss = { moodDialogOpen = false },
+    )
+  }
+
+  if (adminPassDialogOpen) {
+    AlertDialog(
+      onDismissRequest = { adminPassDialogOpen = false },
+      containerColor = ObsidianSurface,
+      title = { Text("Admin Password Required", color = Color.White, fontWeight = FontWeight.Bold) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text(
+            text = "Enter the admin password to unlock the Premium License Key Generator.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          OutlinedTextField(
+            value = adminPassInput,
+            onValueChange = {
+              adminPassInput = it
+              adminPassError = null
+            },
+            label = { Text("Admin Password") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            colors =
+              OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = NeonPurple,
+                unfocusedBorderColor = ObsidianOutline,
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+              ),
+            modifier = Modifier.fillMaxWidth().testTag("admin_password_input"),
+          )
+          if (!adminPassError.isNullOrBlank()) {
+            Text(adminPassError.orEmpty(), style = MaterialTheme.typography.bodySmall, color = CrimsonAlert)
+          }
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            if (onVerifyAdminPasscode(adminPassInput)) {
+              adminUnlocked = true
+              adminPassDialogOpen = false
+              adminPassError = null
+            } else {
+              adminPassError = "Incorrect admin password."
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = NeonPurple),
+          modifier = Modifier.testTag("admin_password_unlock_button"),
+        ) {
+          Text("Unlock")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { adminPassDialogOpen = false }) {
+          Text("Cancel", color = SkyCyan)
+        }
+      },
     )
   }
 }

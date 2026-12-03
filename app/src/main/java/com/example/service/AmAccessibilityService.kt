@@ -268,7 +268,7 @@ class AmAccessibilityService : AccessibilityService() {
     if (isProtectedScreen()) return null
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
 
-    return withTimeoutOrNull(3_500L) {
+    return withTimeoutOrNull(2_200L) {
       suspendCancellableCoroutine { cont ->
         try {
           takeScreenshot(
@@ -367,6 +367,7 @@ class AmAccessibilityService : AccessibilityService() {
     val roots = collectInteractiveRoots()
     if (roots.isEmpty()) return false
     val exactMatches = mutableListOf<AccessibilityNodeInfo>()
+    val prefixMatches = mutableListOf<AccessibilityNodeInfo>()
     val partialMatches = mutableListOf<AccessibilityNodeInfo>()
 
     for (root in roots) {
@@ -383,16 +384,39 @@ class AmAccessibilityService : AccessibilityService() {
         val viewId = node.viewIdResourceName?.substringAfterLast('/')?.trim()?.lowercase().orEmpty()
         when {
           text == cleanTarget || desc == cleanTarget || hint == cleanTarget -> exactMatches.add(node)
+          text.startsWith(cleanTarget) || desc.startsWith(cleanTarget) || hint.startsWith(cleanTarget) ->
+            prefixMatches.add(node)
           text.contains(cleanTarget) || desc.contains(cleanTarget) || hint.contains(cleanTarget) || viewId.contains(cleanTarget) ->
             partialMatches.add(node)
         }
       }
     }
 
-    val candidates = if (exactMatches.isNotEmpty()) exactMatches else partialMatches
+    val candidates =
+      when {
+        exactMatches.isNotEmpty() -> exactMatches
+        prefixMatches.isNotEmpty() -> prefixMatches
+        else -> partialMatches
+      }
     if (candidates.isEmpty()) return false
-    val safeIndex = occurrenceIndex.coerceIn(0, candidates.lastIndex)
-    val chosen = candidates[safeIndex]
+    // Prefer candidates that are clickable or have a clickable ancestor
+    val orderedCandidates =
+      candidates.sortedByDescending { node ->
+        var p: AccessibilityNodeInfo? = node
+        var depth = 0
+        var clickable = false
+        while (p != null && depth < 4) {
+          if (p.isClickable) {
+            clickable = true
+            break
+          }
+          p = p.parent
+          depth++
+        }
+        if (clickable) 1 else 0
+      }
+    val safeIndex = occurrenceIndex.coerceIn(0, orderedCandidates.lastIndex)
+    val chosen = orderedCandidates[safeIndex]
 
     var clickableNode: AccessibilityNodeInfo? = chosen
     while (clickableNode != null && !clickableNode.isClickable) {
@@ -482,7 +506,18 @@ class AmAccessibilityService : AccessibilityService() {
       Bundle().apply {
         putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
       }
-    val typed = editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    var typed = editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+    if (!typed && text.isNotEmpty()) {
+      val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+      if (cm != null) {
+        val prevClip = cm.primaryClip
+        cm.setPrimaryClip(ClipData.newPlainText("AMY AI Input", text))
+        typed = editable.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        if (prevClip != null) {
+          cm.setPrimaryClip(prevClip)
+        }
+      }
+    }
     if (typed && submitSearch) {
       var submitted = false
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -567,7 +602,7 @@ class AmAccessibilityService : AccessibilityService() {
   private fun performTapGesture(x: Float, y: Float): Boolean {
     if (x < 0f || y < 0f) return false
     val path = Path().apply { moveTo(x, y) }
-    val stroke = GestureDescription.StrokeDescription(path, 0L, 65L)
+    val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
     return dispatchGesture(gesture, null, null)
   }
@@ -578,7 +613,7 @@ class AmAccessibilityService : AccessibilityService() {
         moveTo(startX, startY)
         lineTo(endX, endY)
       }
-    val stroke = GestureDescription.StrokeDescription(path, 0L, 280L)
+    val stroke = GestureDescription.StrokeDescription(path, 0L, 200L)
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
     return dispatchGesture(gesture, null, null)
   }

@@ -38,8 +38,12 @@ data class LicenseUiStatus(
 )
 
 object LicenseManager {
+  const val SUPPORT_WHATSAPP_NUMBER = "03462455545"
+  const val SUPPORT_WHATSAPP_E164 = "923462455545"
+  const val SUPPORT_EMAIL = "aneesmalik1172@gmail.com"
+
   private const val SIGNING_SALT = "AM_AI_DEVICE_BIND_V2_94F3EB6D"
-  private const val TRIAL_DURATION_MS = 24L * 60L * 60_000L
+  private const val TRIAL_DURATION_MS = 1L * 60L * 60_000L
 
   // SHA-256 digests of normalized admin passcodes (whitespace stripped, lowercased)
   private val ADMIN_PASSCODE_DIGESTS =
@@ -153,8 +157,8 @@ object LicenseManager {
     val timer = "%02d:%02d:%02d".format(hours, mins, secs)
     val badgeTimer = if (hours > 0L) "${hours}h ${mins}m" else "%02d:%02d".format(mins, secs)
     val banner =
-      if (remSec > 0L) "Free Trial: $timer remaining · Tap to Activate"
-      else "24h Trial Expired · Tap to Activate AM AI"
+      if (remSec > 0L) "1-Hour Free Trial: $timer remaining · Tap to Activate"
+      else "1-Hour Trial Expired · Purchase Premium License Key"
 
     return LicenseUiStatus(
       isPermanent = false,

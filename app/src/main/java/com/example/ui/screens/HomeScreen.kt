@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -78,6 +79,8 @@ import com.example.data.AssistantPreferences
 import com.example.data.BatteryStatus
 import com.example.data.VoiceLanguage
 import com.example.domain.AgentTaskState
+import com.example.domain.LicenseManager
+import com.example.domain.LicenseUiStatus
 import com.example.ui.components.AmAiOrbVisualizer
 import com.example.ui.theme.AmberTrial
 import com.example.ui.theme.CrimsonAlert
@@ -113,14 +116,11 @@ fun HomeScreen(
   onNavigateToRoutines: () -> Unit,
   onNavigateToStudy: () -> Unit,
   agentTaskState: AgentTaskState = AgentTaskState(),
-  voiceFallbackPrompt: String? = null,
+  licenseStatus: LicenseUiStatus = LicenseManager.evaluateStatus(preferences),
+  onOpenLicenseDialog: () -> Unit = {},
   onConfirmPendingAction: () -> Unit = {},
   onCancelPendingAction: () -> Unit = {},
   onStopAgentTask: () -> Unit = {},
-  onApproveDeviceVoice: () -> Unit = {},
-  onRetryElevenLabs: () -> Unit = {},
-  onOpenVoiceSettings: () -> Unit = {},
-  onDismissFallbackPrompt: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var commandInput by remember { mutableStateOf("") }
@@ -194,6 +194,38 @@ fun HomeScreen(
             overflow = TextOverflow.Ellipsis,
           )
         }
+        Spacer(modifier = Modifier.height(6.dp))
+        val badgeAccent =
+          when {
+            licenseStatus.isLicensedActive -> EmeraldAccent
+            licenseStatus.isTrialActive -> SkyCyan
+            else -> CrimsonAlert
+          }
+        Surface(
+          shape = RoundedCornerShape(50),
+          color = badgeAccent.copy(alpha = 0.14f),
+          border = BorderStroke(1.dp, badgeAccent.copy(alpha = 0.65f)),
+          modifier = Modifier.clickable(onClick = onOpenLicenseDialog).testTag("home_license_badge"),
+        ) {
+          Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Icon(
+              imageVector = Icons.Filled.VpnKey,
+              contentDescription = "License status",
+              tint = badgeAccent,
+              modifier = Modifier.size(12.dp),
+            )
+            Spacer(modifier = Modifier.width(5.dp))
+            Text(
+              text = licenseStatus.badgeText,
+              style = MaterialTheme.typography.labelSmall,
+              color = badgeAccent,
+              fontWeight = FontWeight.Bold,
+            )
+          }
+        }
       }
 
       Surface(
@@ -226,72 +258,6 @@ fun HomeScreen(
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-          }
-        }
-      }
-    }
-
-    if (!voiceFallbackPrompt.isNullOrBlank()) {
-      Spacer(modifier = Modifier.height(10.dp))
-      Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = ObsidianSurfaceElevated,
-        border = BorderStroke(1.dp, AmberTrial.copy(alpha = 0.75f)),
-        modifier = Modifier.fillMaxWidth().testTag("elevenlabs_unavailable_card"),
-      ) {
-        Column(
-          modifier = Modifier.padding(14.dp),
-          verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-          ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-              Icon(Icons.Filled.ErrorOutline, contentDescription = null, tint = AmberTrial, modifier = Modifier.size(18.dp))
-              Spacer(modifier = Modifier.width(8.dp))
-              Text(
-                text = "ElevenLabs Voice Unavailable",
-                style = MaterialTheme.typography.titleSmall,
-                color = AmberTrial,
-                fontWeight = FontWeight.Bold,
-              )
-            }
-            IconButton(
-              onClick = onDismissFallbackPrompt,
-              modifier = Modifier.size(32.dp),
-            ) {
-              Icon(Icons.Filled.Close, contentDescription = "Dismiss prompt", tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(16.dp))
-            }
-          }
-          Text(
-            text = voiceFallbackPrompt,
-            style = MaterialTheme.typography.bodySmall,
-            color = Color.White.copy(alpha = 0.9f),
-          )
-          Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            Button(
-              onClick = onRetryElevenLabs,
-              colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
-              modifier = Modifier.weight(1f).testTag("elevenlabs_retry_button"),
-            ) {
-              Text("Retry", fontSize = 12.sp)
-            }
-            OutlinedButton(
-              onClick = onOpenVoiceSettings,
-              border = BorderStroke(1.dp, SkyCyan),
-              modifier = Modifier.weight(1f).testTag("elevenlabs_settings_button"),
-            ) {
-              Text("Settings", color = SkyCyan, fontSize = 12.sp)
-            }
-          }
-          OutlinedButton(
-            onClick = onApproveDeviceVoice,
-            border = BorderStroke(1.dp, AmberTrial.copy(alpha = 0.7f)),
-            modifier = Modifier.fillMaxWidth().testTag("approve_device_voice_button"),
-          ) {
-            Text("Use Temporary Device Voice Until Restored", color = AmberTrial, fontSize = 12.sp)
           }
         }
       }

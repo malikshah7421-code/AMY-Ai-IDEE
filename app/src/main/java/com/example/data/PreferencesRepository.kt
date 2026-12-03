@@ -377,6 +377,15 @@ class PreferencesRepository(private val context: Context) {
     }
   }
 
+  suspend fun clearCustomVoiceConfig() {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[voiceProviderKey] = VoiceProvider.LOCAL_DEFAULT.name
+      prefs[customVoiceApiKeyPref] = ""
+      prefs[customVoiceIdKey] = ""
+      prefs[useCustomVoiceIdKey] = false
+    }
+  }
+
   suspend fun setHandsFreeAutoListen(enabled: Boolean) {
     context.applicationContext.amaiDataStore.edit { prefs -> prefs[handsFreeKey] = enabled }
   }

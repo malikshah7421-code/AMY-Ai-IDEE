@@ -39,6 +39,10 @@ import com.example.domain.AgentTaskEngine
 import com.example.domain.AgentTaskState
 import com.example.domain.DeviceAction
 import com.example.domain.DeviceCommandParser
+import com.example.domain.LicenseDuration
+import com.example.domain.LicenseManager
+import com.example.domain.LicenseUiStatus
+import com.example.domain.LicenseVerificationResult
 import com.example.domain.SystemPanelType
 import com.example.service.AmAccessibilityService
 import com.example.service.ApkInstallEvent
@@ -230,6 +234,20 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   private val _moveToBackgroundSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
   val moveToBackgroundSignal: SharedFlow<Unit> = _moveToBackgroundSignal.asSharedFlow()
 
+  private val _nowMsFlow = MutableStateFlow(System.currentTimeMillis())
+
+  val licenseStatus: StateFlow<LicenseUiStatus> =
+    combine(preferences, _nowMsFlow) { prefs, now ->
+      LicenseManager.evaluateStatus(prefs, now)
+    }.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000L),
+      initialValue = LicenseManager.evaluateStatus(AssistantPreferences(), System.currentTimeMillis()),
+    )
+
+  private val _showLicensePopup = MutableStateFlow(false)
+  val showLicensePopup: StateFlow<Boolean> = _showLicensePopup.asStateFlow()
+
   private var apkDownloadJob: Job? = null
   private var updatePollingJob: Job? = null
   @Volatile private var lastAutoUpdateCheckMs = 0L
@@ -237,15 +255,41 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   @Volatile private var handsFreeSessionActive = false
   @Volatile private var sessionGreetingPlayed = false
   @Volatile private var consecutiveIdleRetries = 0
+  @Volatile private var expiryPopupAutoShown = false
 
   init {
     viewModelScope.launch {
+      val uid = LicenseManager.computeDeviceUid(appContext)
+      prefsRepository.ensureDeviceUidAndTrial(uid = uid, nowMs = System.currentTimeMillis())
       try {
         repository.seedDefaultRoutinesIfEmpty()
       } catch (e: Exception) {
         Log.e(TAG, "Failed to seed default routines on startup", e)
       }
       refreshDeviceStatus()
+    }
+
+    viewModelScope.launch {
+      while (true) {
+        delay(1_000L)
+        _nowMsFlow.value = System.currentTimeMillis()
+      }
+    }
+
+    viewModelScope.launch {
+      combine(preferences, _nowMsFlow) { prefs, now ->
+        prefs to LicenseManager.evaluateStatus(prefs, now)
+      }.collect { (prefs, status) ->
+        if (!prefs.onboardingCompleted) return@collect
+        if (status.isLicensedActive || status.isTrialActive) {
+          expiryPopupAutoShown = false
+        } else if (!expiryPopupAutoShown) {
+          expiryPopupAutoShown = true
+          handsFreeSessionActive = false
+          voiceController.stopListening()
+          _showLicensePopup.value = true
+        }
+      }
     }
 
     voiceController.setOnVoiceUnavailableListener { reason, keyMissingOrAuthError ->
@@ -421,7 +465,82 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
+  fun openLicensePopup() {
+    _showLicensePopup.value = true
+  }
+
+  fun dismissLicensePopup() {
+    _showLicensePopup.value = false
+  }
+
+  fun verifyAdminPasscode(passcode: String): Boolean = LicenseManager.verifyAdminPassword(passcode)
+
+  fun generateLicenseKeyForDevice(targetUid: String, duration: LicenseDuration): String =
+    LicenseManager.generateDeviceBoundKey(targetUid, duration)
+
+  fun activateLicenseKey(rawKey: String, onResult: (Boolean, String) -> Unit) {
+    val deviceUid = preferences.value.deviceUid.ifBlank { LicenseManager.computeDeviceUid(appContext) }
+    when (val res = LicenseManager.verifyAndActivateKey(rawKey, deviceUid, System.currentTimeMillis())) {
+      is LicenseVerificationResult.Valid -> {
+        viewModelScope.launch {
+          prefsRepository.ensureDeviceUidAndTrial(deviceUid, System.currentTimeMillis())
+          prefsRepository.saveActivatedLicense(res.normalizedKey, res.durationLabel, res.expiresAtMs)
+          expiryPopupAutoShown = false
+          _showLicensePopup.value = false
+          val msg = "Premium license activated (${res.durationLabel}). Thank you!"
+          _statusBanner.value = msg
+          onResult(true, msg)
+        }
+      }
+      is LicenseVerificationResult.Invalid -> {
+        onResult(false, res.reason)
+      }
+    }
+  }
+
+  private fun ensureAppUnlocked(speakNotice: Boolean = true): Boolean {
+    val st = LicenseManager.evaluateStatus(preferences.value, System.currentTimeMillis())
+    if (st.isLicensedActive || st.isTrialActive) return true
+    handsFreeSessionActive = false
+    voiceController.stopListening()
+    _showLicensePopup.value = true
+    val prefs = preferences.value
+    val msg =
+      if (prefs.voiceLanguage == VoiceLanguage.URDU) {
+        "آپ کا ایک گھنٹے کا فری ٹرائل ختم ہو چکا ہے۔ جاری رکھنے کے لیے پریمیم لائسنس کی خریدیں۔"
+      } else {
+        "Your 1-hour free trial has expired. Please purchase a premium license key to continue using AMY AI."
+      }
+    _statusBanner.value = msg
+    if (speakNotice) {
+      voiceController.speak(
+        text = msg,
+        language = prefs.voiceLanguage,
+        speed = prefs.ttsSpeed,
+        pitch = prefs.ttsPitch,
+        voiceStyle = prefs.ttsVoiceStyle,
+        muted = prefs.ttsMuted,
+      )
+    }
+    return false
+  }
+
+  fun deleteCustomVoiceConfig() {
+    viewModelScope.launch {
+      prefsRepository.clearCustomVoiceConfig()
+      voiceController.updateCustomVoiceConfig(
+        provider = VoiceProvider.LOCAL_DEFAULT,
+        apiKey = "",
+        customVoiceId = "",
+        useCustomVoiceId = false,
+      )
+      _voiceFallbackPrompt.value = null
+      _statusBanner.value = "Custom voice deleted. Default Realistic Voice active."
+    }
+  }
+
   fun startVoiceCapture(resetRetries: Boolean = true) {
+    if (!ensureAppUnlocked(speakNotice = resetRetries)) return
     refreshDeviceStatus()
     if (!_permissions.value.microphoneGranted) {
       _aiError.value = "Please grant Microphone permission first to speak with ${preferences.value.assistantName}."
@@ -554,6 +673,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   fun resumeHandsFreeIfNeeded() {
     refreshDeviceStatus()
     val prefs = preferences.value
+    val st = LicenseManager.evaluateStatus(prefs, System.currentTimeMillis())
+    if (!st.isLicensedActive && !st.isTrialActive) return
     if (
       prefs.onboardingCompleted &&
         prefs.handsFreeAutoListen &&
@@ -584,6 +705,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch {
       val prefs = prefsRepository.preferences.first()
       refreshDeviceStatus()
+      if (!ensureAppUnlocked(speakNotice = true)) return@launch
       handsFreeSessionActive = prefs.handsFreeAutoListen && _permissions.value.microphoneGranted
       val greeting =
         when (prefs.voiceLanguage) {
@@ -714,6 +836,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   fun submitCommandOrChat(rawText: String, fromVoice: Boolean = false) {
     val input = rawText.trim()
     if (input.isEmpty()) return
+    if (!ensureAppUnlocked()) return
 
     val prefs = preferences.value
 
@@ -1076,11 +1199,13 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun runRoutine(routine: VoiceRoutine) {
+    if (!ensureAppUnlocked()) return
     val prompt = routine.targetValue.ifBlank { routine.triggerPhrase }
     submitCommandOrChat(prompt)
   }
 
   fun analyzeVisualImage(bitmap: Bitmap, question: String) {
+    if (!ensureAppUnlocked()) return
     if (_scanLoading.value) return
     viewModelScope.launch {
       _scanLoading.value = true
@@ -1114,6 +1239,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun runWorkspaceGeneration(prompt: String) {
+    if (!ensureAppUnlocked()) return
     if (_workspaceLoading.value || prompt.isBlank()) return
     val prefs = preferences.value
     viewModelScope.launch {
