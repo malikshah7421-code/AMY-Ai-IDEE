@@ -5,24 +5,53 @@ import android.content.Context
 import android.provider.Settings
 import com.example.data.AssistantPreferences
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
-import kotlin.random.Random
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
-enum class LicenseDuration(val code: String, val label: String, val durationMs: Long) {
-  TRIAL_7M("7MIN", "7 Minutes", 7L * 60_000L),
-  HOUR_1("1HR", "1 Hour", 60L * 60_000L),
-  DAY_1("1DAY", "1 Day", 24L * 60L * 60_000L),
-  DAYS_7("7DAY", "7 Days", 7L * 24L * 60L * 60_000L),
-  DAYS_30("30DY", "30 Days", 30L * 24L * 60L * 60_000L),
-  YEAR_1("1YR", "1 Year", 365L * 24L * 60L * 60_000L),
-  PERMANENT("LIFE", "Permanent", Long.MAX_VALUE),
+data class CustomLicenseDuration(
+  val minutes: Int = 0,
+  val hours: Int = 0,
+  val days: Int = 0,
+  val months: Int = 0,
+  val years: Int = 0,
+) {
+  val totalMinutes: Long
+    get() =
+      minutes.coerceIn(0, 99_999).toLong() +
+        hours.coerceIn(0, 99_999).toLong() * 60L +
+        days.coerceIn(0, 99_999).toLong() * 1_440L +
+        months.coerceIn(0, 9_999).toLong() * 43_200L +
+        years.coerceIn(0, 999).toLong() * 525_600L
+
+  val durationMs: Long
+    get() = totalMinutes * 60_000L
+
+  val isValid: Boolean
+    get() = totalMinutes > 0L
+
+  fun formatLabel(): String {
+    if (totalMinutes <= 0L) return "None"
+    val parts = mutableListOf<String>()
+    if (years > 0) parts += if (years == 1) "1 Year" else "$years Years"
+    if (months > 0) parts += if (months == 1) "1 Month" else "$months Months"
+    if (days > 0) parts += if (days == 1) "1 Day" else "$days Days"
+    if (hours > 0) parts += if (hours == 1) "1 Hour" else "$hours Hours"
+    if (minutes > 0) parts += if (minutes == 1) "1 Min" else "$minutes Min"
+    return parts.joinToString(" ")
+  }
 }
 
 sealed interface LicenseVerificationResult {
   data class Valid(
     val normalizedKey: String,
+    val keyDigest: String,
     val durationLabel: String,
+    val addedDurationMs: Long,
     val expiresAtMs: Long,
+    val totalRemainingMs: Long,
+    val stacked: Boolean,
   ) : LicenseVerificationResult
 
   data class Invalid(val reason: String) : LicenseVerificationResult
@@ -42,8 +71,27 @@ object LicenseManager {
   const val SUPPORT_WHATSAPP_E164 = "923462455545"
   const val SUPPORT_EMAIL = "aneesmalik1172@gmail.com"
 
-  private const val SIGNING_SALT = "AM_AI_DEVICE_BIND_V2_94F3EB6D"
-  private const val TRIAL_DURATION_MS = 1L * 60L * 60_000L
+  const val TRIAL_DURATION_MS = 20L * 60_000L
+  private const val MINUTES_PER_HOUR = 60L
+  private const val MINUTES_PER_DAY = 1_440L
+  private const val MINUTES_PER_MONTH = 43_200L
+  private const val MINUTES_PER_YEAR = 525_600L
+  private const val MAX_LICENSE_MINUTES = 100L * MINUTES_PER_YEAR
+
+  private val HEX_NONCE_REGEX = Regex("^[0-9A-F]{8}$")
+  private val HEX_MAC_REGEX = Regex("^[0-9A-F]{16}$")
+  private val SECURE_RANDOM = SecureRandom()
+
+  // Derived internal HMAC secret segments so keys cannot be reversed or forged by inspecting key strings.
+  private val HMAC_SECRET_BYTES: ByteArray by lazy {
+    val parts =
+      listOf(
+        "AM_AI_KEYFORGE_V2",
+        "8D4B2F91C6A03E75",
+        "SIGMA_HMAC_GUARD_7719",
+      )
+    MessageDigest.getInstance("SHA-256").digest(parts.joinToString(":").toByteArray(Charsets.UTF_8))
+  }
 
   // SHA-256 digests of normalized admin passcodes (whitespace stripped, lowercased)
   private val ADMIN_PASSCODE_DIGESTS =
@@ -73,48 +121,112 @@ object LicenseManager {
 
   fun generateDeviceBoundKey(
     targetDeviceId: String,
-    duration: LicenseDuration,
+    duration: CustomLicenseDuration,
   ): String {
     val cleanId = targetDeviceId.trim().uppercase()
-    val nonce = Random.nextInt(0x1000, 0x10000).toString(16).uppercase()
-    val sig = computeBoundSegment("$cleanId:${duration.code}:$nonce:$SIGNING_SALT", 6)
-    return "AM-${duration.code}-$nonce-$sig"
+    val totalMinutes = duration.totalMinutes
+    if (cleanId.isEmpty() || totalMinutes <= 0L || totalMinutes > MAX_LICENSE_MINUTES) {
+      return ""
+    }
+    val durToken = totalMinutes.toString(36).uppercase()
+    val nonceBytes = ByteArray(4).also { SECURE_RANDOM.nextBytes(it) }
+    val nonce = nonceBytes.joinToString("") { "%02X".format(it) }
+    val sig = hmacSha256Hex("AM2|$cleanId|$durToken|$nonce").take(16)
+    return "AM2-$durToken-$nonce-$sig"
   }
 
   fun verifyAndActivateKey(
     rawKey: String,
     thisDeviceUid: String,
+    currentPrefs: AssistantPreferences = AssistantPreferences(),
     nowMs: Long = System.currentTimeMillis(),
   ): LicenseVerificationResult {
     val cleanKey = rawKey.trim().uppercase()
-    val parts = cleanKey.split("-")
-    if (parts.size != 4 || parts[0] != "AM") {
-      return LicenseVerificationResult.Invalid("Invalid key format. Expected AM-XXXX-XXXX-XXXXXX.")
+    if (cleanKey.isEmpty()) {
+      return LicenseVerificationResult.Invalid("Please enter a valid license key.")
     }
-    val durCode = parts[1]
-    val nonce = parts[2]
-    val sig = parts[3]
 
-    val duration =
-      LicenseDuration.entries.firstOrNull { it.code == durCode }
-        ?: return LicenseVerificationResult.Invalid("Unrecognized license duration segment.")
+    val keyDigest = sha256Hex(cleanKey)
+    val alreadyUsed =
+      keyDigest in currentPrefs.usedLicenseKeys ||
+        cleanKey in currentPrefs.usedLicenseKeys ||
+        cleanKey == currentPrefs.activatedLicenseKey.trim().uppercase()
+    if (alreadyUsed) {
+      return LicenseVerificationResult.Invalid("This license key has already been used and expired.")
+    }
 
-    val cleanUid = thisDeviceUid.trim().uppercase()
-    val expectedSig = computeBoundSegment("$cleanUid:${duration.code}:$nonce:$SIGNING_SALT", 6)
-    if (sig != expectedSig) {
+    val parts = cleanKey.split("-")
+    if (parts.size == 4 && parts[0] == "AM") {
       return LicenseVerificationResult.Invalid(
-        "This key is bound to another Device UID and cannot be used on this device.",
+        "Legacy key format is no longer accepted. Please request a new v2 license key.",
+      )
+    }
+    if (parts.size != 4 || parts[0] != "AM2") {
+      return LicenseVerificationResult.Invalid(
+        "Invalid key format. Expected AM2-XXXX-XXXXXXXX-XXXXXXXXXXXXXXXX.",
       )
     }
 
-    val expiresAt =
-      if (duration == LicenseDuration.PERMANENT) Long.MAX_VALUE
-      else nowMs + duration.durationMs
+    val durToken = parts[1]
+    val nonce = parts[2]
+    val sig = parts[3]
+
+    if (!HEX_NONCE_REGEX.matches(nonce) || !HEX_MAC_REGEX.matches(sig)) {
+      return LicenseVerificationResult.Invalid("Malformed or tampered license key.")
+    }
+
+    val totalMinutes = durToken.toLongOrNull(36)
+    if (totalMinutes == null ||
+      totalMinutes <= 0L ||
+      totalMinutes > MAX_LICENSE_MINUTES ||
+      totalMinutes.toString(36).uppercase() != durToken
+    ) {
+      return LicenseVerificationResult.Invalid("Unrecognized license duration segment.")
+    }
+
+    val cleanUid = thisDeviceUid.trim().uppercase()
+    if (cleanUid.isEmpty()) {
+      return LicenseVerificationResult.Invalid("Device UID is not ready yet. Please try again.")
+    }
+
+    val expectedSig = hmacSha256Hex("AM2|$cleanUid|$durToken|$nonce").take(16)
+    val matches =
+      MessageDigest.isEqual(
+        sig.toByteArray(Charsets.US_ASCII),
+        expectedSig.toByteArray(Charsets.US_ASCII),
+      )
+    if (!matches) {
+      return LicenseVerificationResult.Invalid(
+        "Invalid key or this key is bound to another Device UID.",
+      )
+    }
+
+    val addedMs = totalMinutes * 60_000L
+    val effectiveTrialStart =
+      if (currentPrefs.trialStartedAtMs > 0L) currentPrefs.trialStartedAtMs else nowMs
+    val trialEndMs = effectiveTrialStart + TRIAL_DURATION_MS
+    val existingLicenseEndMs =
+      if (currentPrefs.activatedLicenseKey.isNotBlank() && currentPrefs.licenseExpiresAtMs > 0L) {
+        currentPrefs.licenseExpiresAtMs
+      } else {
+        0L
+      }
+
+    val baseEndMs = maxOf(nowMs, existingLicenseEndMs, trialEndMs)
+    val newExpiresAtMs =
+      if (existingLicenseEndMs == Long.MAX_VALUE) Long.MAX_VALUE else baseEndMs + addedMs
+    val totalRemainingMs =
+      if (newExpiresAtMs == Long.MAX_VALUE) Long.MAX_VALUE
+      else (newExpiresAtMs - nowMs).coerceAtLeast(addedMs)
 
     return LicenseVerificationResult.Valid(
       normalizedKey = cleanKey,
-      durationLabel = duration.label,
-      expiresAtMs = expiresAt,
+      keyDigest = keyDigest,
+      durationLabel = formatMinutesLabel(totalMinutes),
+      addedDurationMs = addedMs,
+      expiresAtMs = newExpiresAtMs,
+      totalRemainingMs = totalRemainingMs,
+      stacked = baseEndMs > nowMs,
     )
   }
 
@@ -138,12 +250,13 @@ object LicenseManager {
     if (isTimedActive) {
       val remSec = ((prefs.licenseExpiresAtMs - nowMs) / 1000L).coerceAtLeast(0L)
       val formatted = formatDurationRemaining(remSec)
+      val label = prefs.licenseDurationLabel.ifBlank { "Premium" }
       return LicenseUiStatus(
         isPermanent = false,
         isLicensedActive = true,
         isTrialActive = false,
         trialRemainingSeconds = remSec,
-        bannerText = "${prefs.licenseDurationLabel} License Active · $formatted left",
+        bannerText = "$label License Active · $formatted left",
         badgeText = "Active · $formatted",
       )
     }
@@ -157,8 +270,8 @@ object LicenseManager {
     val timer = "%02d:%02d:%02d".format(hours, mins, secs)
     val badgeTimer = if (hours > 0L) "${hours}h ${mins}m" else "%02d:%02d".format(mins, secs)
     val banner =
-      if (remSec > 0L) "1-Hour Free Trial: $timer remaining · Tap to Activate"
-      else "1-Hour Trial Expired · Purchase Premium License Key"
+      if (remSec > 0L) "20-Min Free Trial: $timer remaining · Tap to Activate"
+      else "20-Min Trial Expired · Purchase Premium License Key"
 
     return LicenseUiStatus(
       isPermanent = false,
@@ -170,22 +283,47 @@ object LicenseManager {
     )
   }
 
-  private fun formatDurationRemaining(seconds: Long): String {
-    val days = seconds / 86400L
-    val hours = (seconds % 86400L) / 3600L
-    val mins = (seconds % 3600L) / 60L
+  fun formatMinutesLabel(totalMinutes: Long): String {
+    if (totalMinutes <= 0L) return "None"
+    var rem = totalMinutes
+    val years = rem / MINUTES_PER_YEAR
+    rem %= MINUTES_PER_YEAR
+    val months = rem / MINUTES_PER_MONTH
+    rem %= MINUTES_PER_MONTH
+    val days = rem / MINUTES_PER_DAY
+    rem %= MINUTES_PER_DAY
+    val hours = rem / MINUTES_PER_HOUR
+    val mins = rem % MINUTES_PER_HOUR
+
+    val parts = mutableListOf<String>()
+    if (years > 0L) parts += if (years == 1L) "1 Year" else "$years Years"
+    if (months > 0L) parts += if (months == 1L) "1 Month" else "$months Months"
+    if (days > 0L) parts += if (days == 1L) "1 Day" else "$days Days"
+    if (hours > 0L) parts += if (hours == 1L) "1 Hour" else "$hours Hours"
+    if (mins > 0L) parts += if (mins == 1L) "1 Min" else "$mins Min"
+    return parts.joinToString(" ")
+  }
+
+  fun formatDurationRemaining(seconds: Long): String {
+    val safe = seconds.coerceAtLeast(0L)
+    val days = safe / 86400L
+    val hours = (safe % 86400L) / 3600L
+    val mins = (safe % 3600L) / 60L
     return when {
-      days > 0 -> "${days}d ${hours}h"
-      hours > 0 -> "${hours}h ${mins}m"
-      else -> "%02d:%02d".format(mins, seconds % 60L)
+      days > 0L -> "${days}d ${hours}h"
+      hours > 0L -> "${hours}h ${mins}m"
+      else -> "%02d:%02d".format(mins, safe % 60L)
     }
   }
 
-  private fun computeBoundSegment(payload: String, length: Int): String {
-    return sha256Hex(payload).uppercase().take(length)
+  private fun hmacSha256Hex(payload: String): String {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(HMAC_SECRET_BYTES, "HmacSHA256"))
+    val bytes = mac.doFinal(payload.toByteArray(Charsets.UTF_8))
+    return bytes.joinToString("") { "%02X".format(it) }
   }
 
-  private fun sha256Hex(input: String): String {
+  fun sha256Hex(input: String): String {
     val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
     return bytes.joinToString("") { "%02x".format(it) }
   }

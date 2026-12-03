@@ -54,27 +54,18 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Configure consistent debug keystore
-        env:
-          SECRET_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+      - name: Create temporary debug keystore
         shell: bash
         run: |
           set -euo pipefail
           KEYSTORE_PATH="./debug.keystore"
-          if [ -f "$KEYSTORE_PATH" ] && [ -s "$KEYSTORE_PATH" ]; then
+          if [ -f "$KEYSTORE_PATH" ]; then
             echo "Debug keystore already exists at $KEYSTORE_PATH."
-          elif [ -f "./debug.keystore.base64" ] && [ -s "./debug.keystore.base64" ]; then
-            echo "Decoding repository debug.keystore.base64 for consistent app signing..."
-            tr -d '\r\n ' < ./debug.keystore.base64 | base64 -d > "$KEYSTORE_PATH"
-          elif [ -n "${SECRET_KEYSTORE_B64:-}" ]; then
-            echo "Decoding DEBUG_KEYSTORE_BASE64 secret for consistent app signing..."
-            printf '%s' "$SECRET_KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$KEYSTORE_PATH"
           else
             if [ -z "${JAVA_HOME:-}" ] || [ ! -x "${JAVA_HOME}/bin/keytool" ]; then
               echo "::error::keytool from configured Java 17 installation was not found under JAVA_HOME."
               exit 1
             fi
-            echo "No debug.keystore.base64 found; generating fallback debug keystore..."
             "${JAVA_HOME}/bin/keytool" -genkeypair \
               -v \
               -keystore "$KEYSTORE_PATH" \
@@ -88,11 +79,10 @@ jobs:
               -noprompt
           fi
           if [ ! -f "$KEYSTORE_PATH" ] || [ ! -s "$KEYSTORE_PATH" ]; then
-            echo "::error::Debug keystore could not be configured at $KEYSTORE_PATH."
+            echo "::error::Temporary debug keystore could not be created at $KEYSTORE_PATH."
             exit 1
           fi
-          "${JAVA_HOME}/bin/keytool" -list -keystore "$KEYSTORE_PATH" -storepass android -alias androiddebugkey >/dev/null
-          echo "Verified signing keystore at $KEYSTORE_PATH."
+          echo "Temporary debug keystore is present."
 
       - name: Build debug APK
         env:
@@ -167,63 +157,8 @@ jobs:
           {
             echo "asset_path=${ASSET_PATH}"
             echo "asset_name=${ASSET_NAME}"
-            echo "release_dir=${RELEASE_DIR}"
           } >> "$GITHUB_OUTPUT"
           echo "Prepared APK release asset: $ASSET_NAME"
-
-      - name: Generate smart delta patch against previous release
-        id: generate_delta
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          ASSET_PATH="${{ steps.prepare_release_asset.outputs.asset_path }}"
-          RELEASE_DIR="${{ steps.prepare_release_asset.outputs.release_dir }}"
-          RAW_REPO="${GITHUB_REPOSITORY##*/}"
-          SAFE_REPO="$(printf '%s' "$RAW_REPO" | tr -cs 'A-Za-z0-9._-' '-' | sed -E 's/^[.-]+|[.-]+$//g')"
-          if [ -z "$SAFE_REPO" ]; then
-            SAFE_REPO="android-app"
-          fi
-
-          PREV_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=10" --jq '[.[] | select(.draft == false) | select([.assets[].name | endswith(".apk")] | any)][0].tag_name // ""')"
-          if [ -z "$PREV_TAG" ]; then
-            echo "No previous APK release found; skipping delta patch generation."
-            exit 0
-          fi
-
-          PREV_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/prev-apk-XXXXXX")"
-          gh release download "$PREV_TAG" --pattern '*.apk' --dir "$PREV_DIR"
-          PREV_APK="$(find "$PREV_DIR" -maxdepth 1 -type f -name '*.apk' | head -n 1)"
-          if [ -z "$PREV_APK" ] || [ ! -s "$PREV_APK" ]; then
-            echo "Previous APK asset could not be downloaded for $PREV_TAG; skipping delta patch."
-            exit 0
-          fi
-
-          PATCH_NAME="${SAFE_REPO}-delta-to-${GITHUB_RUN_NUMBER}.amypatch"
-          PATCH_PATH="${RELEASE_DIR}/${PATCH_NAME}"
-          python3 .github/scripts/generate_apk_patch.py "$PREV_APK" "$ASSET_PATH" "$PATCH_PATH"
-
-          APK_BYTES="$(wc -c < "$ASSET_PATH")"
-          PATCH_BYTES="$(wc -c < "$PATCH_PATH")"
-          MAX_USEFUL_BYTES=$(( APK_BYTES * 85 / 100 ))
-          if [ "$PATCH_BYTES" -gt 0 ] && [ "$PATCH_BYTES" -lt "$MAX_USEFUL_BYTES" ]; then
-            BASE_SHA256="$(sha256sum "$PREV_APK" | awk '{print $1}')"
-            PATCH_SHA256="$(sha256sum "$PATCH_PATH" | awk '{print $1}')"
-            {
-              echo "patch_path=${PATCH_PATH}"
-              echo "patch_name=${PATCH_NAME}"
-              echo "patch_bytes=${PATCH_BYTES}"
-              echo "base_sha256=${BASE_SHA256}"
-              echo "patch_sha256=${PATCH_SHA256}"
-              echo "prev_tag=${PREV_TAG}"
-            } >> "$GITHUB_OUTPUT"
-            echo "Generated delta patch ${PATCH_NAME} (${PATCH_BYTES} bytes vs ${APK_BYTES} bytes full APK)"
-          else
-            rm -f "$PATCH_PATH"
-            echo "Delta patch (${PATCH_BYTES} bytes) not smaller than 85% of full APK (${APK_BYTES} bytes); skipping patch asset."
-          fi
 
       - name: Publish APK to GitHub Releases
         id: publish_release
@@ -235,12 +170,6 @@ jobs:
           set -euo pipefail
           gh --version
           ASSET_PATH="${{ steps.prepare_release_asset.outputs.asset_path }}"
-          PATCH_PATH="${{ steps.generate_delta.outputs.patch_path }}"
-          PATCH_NAME="${{ steps.generate_delta.outputs.patch_name }}"
-          PATCH_BYTES="${{ steps.generate_delta.outputs.patch_bytes }}"
-          BASE_SHA256="${{ steps.generate_delta.outputs.base_sha256 }}"
-          PATCH_SHA256="${{ steps.generate_delta.outputs.patch_sha256 }}"
-          PREV_TAG="${{ steps.generate_delta.outputs.prev_tag }}"
           if [ -z "$ASSET_PATH" ] || [ ! -f "$ASSET_PATH" ] || [ ! -s "$ASSET_PATH" ] || [[ "$ASSET_PATH" != *.apk ]]; then
             echo "::error::Prepared release APK asset does not exist or is invalid."
             exit 1
@@ -255,14 +184,9 @@ jobs:
             "- GitHub Actions Run Attempt: ${GITHUB_RUN_ATTEMPT}" \
             "- Source Commit SHA: ${GITHUB_SHA}" \
             "- APK SHA-256: ${APK_SHA256}" \
-            "- Signing: Signed with consistent project debug keystore")"
-          UPLOAD_FILES=("$ASSET_PATH")
-          if [ -n "$PATCH_PATH" ] && [ -f "$PATCH_PATH" ] && [ -s "$PATCH_PATH" ]; then
-            UPLOAD_FILES+=("$PATCH_PATH")
-            RELEASE_NOTES="$(printf '%s\n- Delta Base Tag: %s\n- Delta Base SHA-256: %s\n- Delta Patch Asset: %s\n- Delta Patch Size: %s\n- Delta Patch SHA-256: %s' \
-              "$RELEASE_NOTES" "$PREV_TAG" "$BASE_SHA256" "$PATCH_NAME" "$PATCH_BYTES" "$PATCH_SHA256")"
-          fi
-          gh release create "$RELEASE_TAG" "${UPLOAD_FILES[@]}" \
+            "- Purpose: Intended for testing only (not a Play Store production release)" \
+            "- Signing: Signed only with a temporary debug keystore")"
+          gh release create "$RELEASE_TAG" "$ASSET_PATH" \
             --title "$RELEASE_TITLE" \
             --notes "$RELEASE_NOTES" \
             --target "$GITHUB_SHA" \

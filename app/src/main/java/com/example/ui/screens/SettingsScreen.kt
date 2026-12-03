@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -40,8 +42,11 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Hearing
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Refresh
@@ -72,6 +77,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -80,10 +87,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -98,7 +109,7 @@ import com.example.data.PermissionStatusSnapshot
 import com.example.data.TtsVoiceStyle
 import com.example.data.VoiceLanguage
 import com.example.data.VoiceProvider
-import com.example.domain.LicenseDuration
+import com.example.domain.CustomLicenseDuration
 import com.example.domain.LicenseManager
 import com.example.domain.LicenseUiStatus
 import com.example.service.ActiveVoiceEngineMode
@@ -132,7 +143,7 @@ fun SettingsScreen(
   licenseStatus: LicenseUiStatus = LicenseManager.evaluateStatus(preferences),
   onActivateLicenseKey: (String, (Boolean, String) -> Unit) -> Unit = { _, cb -> cb(false, "") },
   onVerifyAdminPasscode: (String) -> Boolean = { false },
-  onGenerateLicenseKey: (String, LicenseDuration) -> String = { _, _ -> "" },
+  onGenerateLicenseKey: (String, CustomLicenseDuration) -> String = { _, _ -> "" },
   onDeleteCustomVoice: () -> Unit = {},
   onSaveIdentity: (String, String) -> Unit,
   onVerifyAndSaveApiKey: (String, (Boolean, String?) -> Unit) -> Unit,
@@ -198,9 +209,16 @@ fun SettingsScreen(
   var adminPassInput by remember { mutableStateOf("") }
   var adminPassError by remember { mutableStateOf<String?>(null) }
   var adminUnlocked by remember { mutableStateOf(false) }
+  var lockTapCount by remember { mutableIntStateOf(0) }
+  var lastLockTapMs by remember { mutableLongStateOf(0L) }
   var adminTargetUid by remember(preferences.deviceUid) { mutableStateOf(preferences.deviceUid) }
-  var adminSelectedDuration by remember { mutableStateOf(LicenseDuration.DAYS_30) }
+  var adminMinInput by remember { mutableStateOf("") }
+  var adminHourInput by remember { mutableStateOf("") }
+  var adminDayInput by remember { mutableStateOf("") }
+  var adminMonthInput by remember { mutableStateOf("") }
+  var adminYearInput by remember { mutableStateOf("") }
   var adminGeneratedKey by remember { mutableStateOf("") }
+  var adminGeneratedLabel by remember { mutableStateOf("") }
 
   var moodDialogOpen by remember { mutableStateOf(false) }
 
@@ -233,7 +251,44 @@ fun SettingsScreen(
       fontWeight = FontWeight.Bold,
     )
 
-    SettingsSectionCard(title = "PREMIUM LICENSE & 1-HOUR FREE TRIAL") {
+    SettingsSectionCard(
+      title = "PREMIUM LICENSE & 20-MIN FREE TRIAL",
+      headerAction = {
+        Box(
+          contentAlignment = Alignment.Center,
+          modifier =
+            Modifier
+              .size(48.dp)
+              .clip(RoundedCornerShape(12.dp))
+              .clickable {
+                if (adminUnlocked) {
+                  adminUnlocked = false
+                  lockTapCount = 0
+                } else {
+                  val now = System.currentTimeMillis()
+                  lockTapCount = if (now - lastLockTapMs > 1_800L) 1 else lockTapCount + 1
+                  lastLockTapMs = now
+                  if (lockTapCount >= 3) {
+                    lockTapCount = 0
+                    adminPassInput = ""
+                    adminPassError = null
+                    adminPassDialogOpen = true
+                  }
+                }
+              }
+              .testTag("settings_admin_lock_icon"),
+        ) {
+          Icon(
+            imageVector = if (adminUnlocked) Icons.Filled.LockOpen else Icons.Filled.Lock,
+            contentDescription = if (adminUnlocked) "Lock key generator" else "License status lock",
+            tint =
+              if (adminUnlocked) NeonPurple
+              else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+            modifier = Modifier.size(16.dp),
+          )
+        }
+      },
+    ) {
       val licenseAccent =
         when {
           licenseStatus.isLicensedActive -> EmeraldAccent
@@ -256,8 +311,8 @@ fun SettingsScreen(
           Text(
             text =
               if (licenseStatus.isLicensedActive) "Full AI access unlocked on this device."
-              else if (licenseStatus.isTrialActive) "Every new user gets a 1-hour free trial. Purchase a key to continue after expiry."
-              else "1-hour trial expired. Activate a device-bound license key below or contact support.",
+              else if (licenseStatus.isTrialActive) "Every new user gets a 20-minute free trial. Purchase a key to continue after expiry."
+              else "20-minute trial expired. Activate a device-bound license key below or contact support.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -305,7 +360,7 @@ fun SettingsScreen(
             licenseFeedback = null
           },
           label = { Text("Enter Premium License Key") },
-          placeholder = { Text("AM-XXXX-XXXX-XXXXXX") },
+          placeholder = { Text("AM2-XXXX-XXXXXXXX-XXXXXXXXXXXXXXXX") },
           singleLine = true,
           colors =
             OutlinedTextFieldDefaults.colors(
@@ -396,29 +451,15 @@ fun SettingsScreen(
         }
       }
 
-      OutlinedButton(
-        onClick = {
-          if (adminUnlocked) {
-            adminUnlocked = false
-          } else {
-            adminPassInput = ""
-            adminPassError = null
-            adminPassDialogOpen = true
-          }
-        },
-        border = BorderStroke(1.dp, NeonPurple.copy(alpha = 0.75f)),
-        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_admin_generator_button"),
-      ) {
-        Icon(Icons.Filled.Lock, contentDescription = null, tint = NeonPurple, modifier = Modifier.size(16.dp))
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(
-          text = if (adminUnlocked) "Lock Admin Key Generator" else "Admin Key Generator (Password Protected)",
-          color = NeonPurple,
-          fontWeight = FontWeight.SemiBold,
-        )
-      }
-
       if (adminUnlocked) {
+        val customDuration =
+          CustomLicenseDuration(
+            minutes = adminMinInput.toIntOrNull() ?: 0,
+            hours = adminHourInput.toIntOrNull() ?: 0,
+            days = adminDayInput.toIntOrNull() ?: 0,
+            months = adminMonthInput.toIntOrNull() ?: 0,
+            years = adminYearInput.toIntOrNull() ?: 0,
+          )
         Surface(
           shape = RoundedCornerShape(14.dp),
           color = ObsidianBg,
@@ -426,12 +467,32 @@ fun SettingsScreen(
           modifier = Modifier.fillMaxWidth().testTag("settings_admin_generator_panel"),
         ) {
           Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-              text = "ADMIN PREMIUM KEY GENERATOR",
-              style = MaterialTheme.typography.labelMedium,
-              color = NeonPurple,
-              fontWeight = FontWeight.Bold,
-            )
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "ADMIN PREMIUM KEY GENERATOR",
+                style = MaterialTheme.typography.labelMedium,
+                color = NeonPurple,
+                fontWeight = FontWeight.Bold,
+              )
+              TextButton(
+                onClick = {
+                  adminMinInput = ""
+                  adminHourInput = ""
+                  adminDayInput = ""
+                  adminMonthInput = ""
+                  adminYearInput = ""
+                  adminGeneratedKey = ""
+                  adminGeneratedLabel = ""
+                },
+                modifier = Modifier.testTag("admin_reset_duration_button"),
+              ) {
+                Text("Reset (None)", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+              }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
               OutlinedTextField(
                 value = adminTargetUid,
@@ -456,34 +517,80 @@ fun SettingsScreen(
               }
             }
 
-            Text("Select License Duration", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            FlowRow(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-              verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              LicenseDuration.entries.forEach { dur ->
-                val selected = adminSelectedDuration == dur
-                Surface(
-                  shape = RoundedCornerShape(12.dp),
-                  color = if (selected) NeonPurple.copy(alpha = 0.35f) else ObsidianSurface,
-                  border = BorderStroke(1.dp, if (selected) NeonPurple else ObsidianOutline),
-                  modifier = Modifier.clickable { adminSelectedDuration = dur },
-                ) {
-                  Text(
-                    text = dur.label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                  )
-                }
-              }
+            Text(
+              text = "Custom Duration (tap number to type or use arrows)",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+              DurationStepperField(
+                label = "Minutes",
+                value = adminMinInput,
+                onValueChange = {
+                  adminMinInput = it
+                  adminGeneratedKey = ""
+                },
+                modifier = Modifier.weight(1f),
+                testTag = "admin_duration_minutes_input",
+              )
+              DurationStepperField(
+                label = "Hours",
+                value = adminHourInput,
+                onValueChange = {
+                  adminHourInput = it
+                  adminGeneratedKey = ""
+                },
+                modifier = Modifier.weight(1f),
+                testTag = "admin_duration_hours_input",
+              )
+              DurationStepperField(
+                label = "Days",
+                value = adminDayInput,
+                onValueChange = {
+                  adminDayInput = it
+                  adminGeneratedKey = ""
+                },
+                modifier = Modifier.weight(1f),
+                testTag = "admin_duration_days_input",
+              )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+              DurationStepperField(
+                label = "Months",
+                value = adminMonthInput,
+                onValueChange = {
+                  adminMonthInput = it
+                  adminGeneratedKey = ""
+                },
+                modifier = Modifier.weight(1f),
+                testTag = "admin_duration_months_input",
+              )
+              DurationStepperField(
+                label = "Years",
+                value = adminYearInput,
+                onValueChange = {
+                  adminYearInput = it
+                  adminGeneratedKey = ""
+                },
+                modifier = Modifier.weight(1f),
+                testTag = "admin_duration_years_input",
+              )
             }
 
+            Text(
+              text =
+                if (customDuration.isValid) "Duration: ${customDuration.formatLabel()}"
+                else "Duration: None (enter any value above to enable Generate)",
+              style = MaterialTheme.typography.labelSmall,
+              color = if (customDuration.isValid) SkyCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
             Button(
-              enabled = adminTargetUid.trim().isNotEmpty(),
+              enabled = adminTargetUid.trim().isNotEmpty() && customDuration.isValid,
               onClick = {
-                adminGeneratedKey = onGenerateLicenseKey(adminTargetUid, adminSelectedDuration)
+                val generated = onGenerateLicenseKey(adminTargetUid, customDuration)
+                adminGeneratedKey = generated
+                adminGeneratedLabel = customDuration.formatLabel()
               },
               colors = ButtonDefaults.buttonColors(containerColor = NeonPurple),
               modifier = Modifier.fillMaxWidth().height(48.dp).testTag("admin_generate_key_button"),
@@ -500,7 +607,7 @@ fun SettingsScreen(
               ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                   Text(
-                    text = "Generated (${adminSelectedDuration.label}):",
+                    text = "Generated ($adminGeneratedLabel):",
                     style = MaterialTheme.typography.labelSmall,
                     color = EmeraldAccent,
                   )
@@ -1888,17 +1995,137 @@ private fun UpdateAvailableBottomSheetContent(
 }
 
 @Composable
+private fun DurationStepperField(
+  label: String,
+  value: String,
+  onValueChange: (String) -> Unit,
+  modifier: Modifier = Modifier,
+  testTag: String,
+) {
+  val numeric = value.toIntOrNull() ?: 0
+  val hasValue = numeric > 0
+  Surface(
+    shape = RoundedCornerShape(12.dp),
+    color = ObsidianSurface,
+    border = BorderStroke(1.dp, if (hasValue) NeonPurple else ObsidianOutline),
+    modifier = modifier,
+  ) {
+    Column(
+      horizontalAlignment = Alignment.CenterHorizontally,
+      modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+    ) {
+      Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = if (hasValue) NeonPurple else MaterialTheme.colorScheme.onSurfaceVariant,
+        fontWeight = FontWeight.SemiBold,
+      )
+      Box(
+        contentAlignment = Alignment.Center,
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .height(32.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable {
+              val next = (numeric + 1).coerceAtMost(9_999)
+              onValueChange(next.toString())
+            }
+            .testTag("${testTag}_up"),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.KeyboardArrowUp,
+          contentDescription = "Increase $label",
+          tint = SkyCyan,
+          modifier = Modifier.size(20.dp),
+        )
+      }
+      Box(
+        contentAlignment = Alignment.Center,
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .height(34.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(ObsidianBg)
+            .padding(horizontal = 4.dp),
+      ) {
+        if (value.isEmpty()) {
+          Text(
+            text = "0",
+            style =
+              TextStyle(
+                color = Color.White.copy(alpha = 0.35f),
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+              ),
+          )
+        }
+        BasicTextField(
+          value = value,
+          onValueChange = { raw ->
+            val digits = raw.filter(Char::isDigit).take(4).trimStart('0')
+            onValueChange(digits)
+          },
+          singleLine = true,
+          keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+          textStyle =
+            TextStyle(
+              color = Color.White,
+              fontSize = 16.sp,
+              fontWeight = FontWeight.Bold,
+              textAlign = TextAlign.Center,
+            ),
+          cursorBrush = SolidColor(NeonPurple),
+          modifier = Modifier.fillMaxWidth().testTag(testTag),
+        )
+      }
+      Box(
+        contentAlignment = Alignment.Center,
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .height(32.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable {
+              val next = numeric - 1
+              onValueChange(if (next <= 0) "" else next.toString())
+            }
+            .testTag("${testTag}_down"),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.KeyboardArrowDown,
+          contentDescription = "Decrease $label",
+          tint = if (hasValue) SkyCyan else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+          modifier = Modifier.size(20.dp),
+        )
+      }
+    }
+  }
+}
+
+@Composable
 private fun SettingsSectionCard(
   title: String,
+  headerAction: (@Composable () -> Unit)? = null,
   content: @Composable () -> Unit,
 ) {
   Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-    Text(
-      text = title,
-      style = MaterialTheme.typography.labelSmall,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-      fontWeight = FontWeight.Bold,
-    )
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = title,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.weight(1f),
+      )
+      headerAction?.invoke()
+    }
     Surface(
       shape = RoundedCornerShape(18.dp),
       color = ObsidianSurface,

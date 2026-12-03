@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.service.CloudVoiceService
 import java.io.IOException
@@ -183,6 +184,7 @@ data class AssistantPreferences(
   val activatedLicenseKey: String = "",
   val licenseDurationLabel: String = "",
   val licenseExpiresAtMs: Long = 0L,
+  val usedLicenseKeys: Set<String> = emptySet(),
   val remoteManifestUrl: String = "",
   val featurePackVersion: Int = 1,
   val featurePackNotes: String = "AMY AI Personal Agent, Natural High-Volume Voice & Fast Cross-App Automation",
@@ -218,6 +220,7 @@ class PreferencesRepository(private val context: Context) {
   private val licenseKey = stringPreferencesKey("activated_license_key")
   private val licenseDurationKey = stringPreferencesKey("license_duration_label")
   private val licenseExpiresKey = longPreferencesKey("license_expires_at_ms")
+  private val usedLicenseKeysPref = stringSetPreferencesKey("used_license_keys")
   private val remoteManifestKey = stringPreferencesKey("remote_manifest_url")
   private val featurePackVersionKey = intPreferencesKey("feature_pack_version")
   private val featurePackNotesKey = stringPreferencesKey("feature_pack_notes")
@@ -278,6 +281,7 @@ class PreferencesRepository(private val context: Context) {
           activatedLicenseKey = prefs[licenseKey] ?: "",
           licenseDurationLabel = prefs[licenseDurationKey] ?: "",
           licenseExpiresAtMs = prefs[licenseExpiresKey] ?: 0L,
+          usedLicenseKeys = prefs[usedLicenseKeysPref] ?: emptySet(),
           remoteManifestUrl = prefs[remoteManifestKey] ?: "",
           featurePackVersion = prefs[featurePackVersionKey] ?: 1,
           featurePackNotes =
@@ -412,11 +416,21 @@ class PreferencesRepository(private val context: Context) {
     context.applicationContext.amaiDataStore.edit { prefs -> prefs[onboardingKey] = completed }
   }
 
-  suspend fun saveActivatedLicense(key: String, durationLabel: String, expiresAtMs: Long) {
+  suspend fun saveActivatedLicense(
+    key: String,
+    keyDigest: String,
+    durationLabel: String,
+    expiresAtMs: Long,
+  ) {
     context.applicationContext.amaiDataStore.edit { prefs ->
       prefs[licenseKey] = key.trim().uppercase()
       prefs[licenseDurationKey] = durationLabel
       prefs[licenseExpiresKey] = expiresAtMs
+      val existingUsed = prefs[usedLicenseKeysPref] ?: emptySet()
+      val cleanDigest = keyDigest.trim()
+      if (cleanDigest.isNotEmpty()) {
+        prefs[usedLicenseKeysPref] = existingUsed + cleanDigest
+      }
     }
   }
 

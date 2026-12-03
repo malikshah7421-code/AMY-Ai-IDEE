@@ -729,7 +729,7 @@ private fun PremiumLicensePopupDialog(
             Text(
               text =
                 if (!isUnlocked) {
-                  "Your 1-hour free trial has ended. Purchase a Premium License Key via WhatsApp (${LicenseManager.SUPPORT_WHATSAPP_NUMBER}) or Email (${LicenseManager.SUPPORT_EMAIL}) and activate below."
+                  "Your 20-minute free trial has ended. Purchase a Premium License Key via WhatsApp (${LicenseManager.SUPPORT_WHATSAPP_NUMBER}) or Email (${LicenseManager.SUPPORT_EMAIL}) and activate below."
                 } else {
                   "Send your Device UID to purchase a premium key anytime."
                 },
@@ -779,7 +779,7 @@ private fun PremiumLicensePopupDialog(
               feedback = null
             },
             label = { Text("License Key") },
-            placeholder = { Text("AM-XXXX-XXXX-XXXXXX") },
+            placeholder = { Text("AM2-XXXX-XXXXXXXX-XXXXXXXXXXXXXXXX") },
             singleLine = true,
             colors =
               OutlinedTextFieldDefaults.colors(
@@ -862,7 +862,7 @@ private fun PremiumLicensePopupDialog(
     },
     confirmButton = {
       TextButton(onClick = onOpenSettings, modifier = Modifier.testTag("popup_open_settings_button")) {
-        Text("Settings / Admin", color = NeonPurple, fontWeight = FontWeight.SemiBold)
+        Text("Open Settings", color = SkyCyan, fontWeight = FontWeight.SemiBold)
       }
     },
     dismissButton = {

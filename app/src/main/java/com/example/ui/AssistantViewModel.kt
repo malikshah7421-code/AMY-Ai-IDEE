@@ -39,7 +39,7 @@ import com.example.domain.AgentTaskEngine
 import com.example.domain.AgentTaskState
 import com.example.domain.DeviceAction
 import com.example.domain.DeviceCommandParser
-import com.example.domain.LicenseDuration
+import com.example.domain.CustomLicenseDuration
 import com.example.domain.LicenseManager
 import com.example.domain.LicenseUiStatus
 import com.example.domain.LicenseVerificationResult
@@ -494,25 +494,42 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun verifyAdminPasscode(passcode: String): Boolean = LicenseManager.verifyAdminPassword(passcode)
 
-  fun generateLicenseKeyForDevice(targetUid: String, duration: LicenseDuration): String =
+  fun generateLicenseKeyForDevice(targetUid: String, duration: CustomLicenseDuration): String =
     LicenseManager.generateDeviceBoundKey(targetUid, duration)
 
   fun activateLicenseKey(rawKey: String, onResult: (Boolean, String) -> Unit) {
-    val deviceUid = preferences.value.deviceUid.ifBlank { LicenseManager.computeDeviceUid(appContext) }
-    when (val res = LicenseManager.verifyAndActivateKey(rawKey, deviceUid, System.currentTimeMillis())) {
-      is LicenseVerificationResult.Valid -> {
-        viewModelScope.launch {
-          prefsRepository.ensureDeviceUidAndTrial(deviceUid, System.currentTimeMillis())
-          prefsRepository.saveActivatedLicense(res.normalizedKey, res.durationLabel, res.expiresAtMs)
+    viewModelScope.launch {
+      val nowMs = System.currentTimeMillis()
+      val current = prefsRepository.preferences.first()
+      val deviceUid = current.deviceUid.ifBlank { LicenseManager.computeDeviceUid(appContext) }
+      if (current.deviceUid.isBlank() || current.trialStartedAtMs == 0L) {
+        prefsRepository.ensureDeviceUidAndTrial(deviceUid, nowMs)
+      }
+      val freshPrefs = prefsRepository.preferences.first()
+      when (val res = LicenseManager.verifyAndActivateKey(rawKey, deviceUid, freshPrefs, nowMs)) {
+        is LicenseVerificationResult.Valid -> {
+          val storedLabel = if (res.stacked) "Premium" else res.durationLabel
+          prefsRepository.saveActivatedLicense(
+            key = res.normalizedKey,
+            keyDigest = res.keyDigest,
+            durationLabel = storedLabel,
+            expiresAtMs = res.expiresAtMs,
+          )
           expiryPopupAutoShown = false
           _showLicensePopup.value = false
-          val msg = "Premium license activated (${res.durationLabel}). Thank you!"
+          val msg =
+            if (res.stacked) {
+              val totalFmt = LicenseManager.formatDurationRemaining(res.totalRemainingMs / 1000L)
+              "Added +${res.durationLabel} to remaining time ($totalFmt total left). Thank you!"
+            } else {
+              "Premium license activated (${res.durationLabel}). Thank you!"
+            }
           _statusBanner.value = msg
           onResult(true, msg)
         }
-      }
-      is LicenseVerificationResult.Invalid -> {
-        onResult(false, res.reason)
+        is LicenseVerificationResult.Invalid -> {
+          onResult(false, res.reason)
+        }
       }
     }
   }
@@ -526,9 +543,9 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     val prefs = preferences.value
     val msg =
       if (prefs.voiceLanguage == VoiceLanguage.URDU) {
-        "آپ کا ایک گھنٹے کا فری ٹرائل ختم ہو چکا ہے۔ جاری رکھنے کے لیے پریمیم لائسنس کی خریدیں۔"
+        "آپ کا 20 منٹ کا فری ٹرائل ختم ہو چکا ہے۔ جاری رکھنے کے لیے پریمیم لائسنس کی خریدیں۔"
       } else {
-        "Your 1-hour free trial has expired. Please purchase a premium license key to continue using AMY AI."
+        "Your 20-minute free trial has expired. Please purchase a premium license key to continue using AMY AI."
       }
     _statusBanner.value = msg
     if (speakNotice) {
