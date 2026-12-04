@@ -68,7 +68,7 @@ class ApkInstallReceiver : BroadcastReceiver() {
         val detail =
           when {
             signatureConflict ->
-              "Installed build has an older temporary signature. Uninstall the old app first, then install this new build from GitHub once — all future updates will install directly inside AMY AI."
+              "Installed build has a different signing key. Your new APK is saved in Downloads so you can uninstall the old app safely and install from Downloads without re-downloading."
             message.isNotBlank() -> message
             status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
               "This APK is incompatible with your device."

@@ -125,6 +125,7 @@ sealed interface AppUpdateUiState {
     val installerMessage: String? = null,
     val needsUnknownSourcesPermission: Boolean = false,
     val hasSignatureConflict: Boolean = false,
+    val savedDownloadsPath: String? = null,
   ) : AppUpdateUiState
 
   data class UpToDate(
@@ -136,6 +137,7 @@ sealed interface AppUpdateUiState {
     val message: String,
     val hasSignatureConflict: Boolean = false,
     val releaseHtmlUrl: String = "",
+    val savedDownloadsPath: String? = null,
   ) : AppUpdateUiState
 }
 
@@ -258,6 +260,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
   private var apkDownloadJob: Job? = null
   private var updatePollingJob: Job? = null
+  @Volatile private var lastVerifiedApkForRecovery: ApkVerificationResult? = null
   @Volatile private var lastAutoUpdateCheckMs = 0L
   @Volatile private var awaitingUnknownAppsPermission = false
   @Volatile private var handsFreeSessionActive = false
@@ -363,6 +366,9 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                   releaseHtmlUrl = _availableUpdateSummary.value?.sheet?.latestRelease?.htmlUrl.orEmpty(),
                 )
             }
+            if (conflict) {
+              backupRecoveryApkToDownloadsIfNeeded()
+            }
           }
           is ApkInstallEvent.Idle -> Unit
         }
@@ -403,6 +409,9 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
           AssistantForegroundService.updatePhase(appContext, phase, statusText)
         }
       }
+    }
+    viewModelScope.launch(Dispatchers.IO) {
+      commandExecutor.warmUpAppCache()
     }
   }
 
@@ -1979,12 +1988,25 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
               _appUpdateState.value = AppUpdateUiState.Error(verification.statusMessage)
               return@launch
             }
+            lastVerifiedApkForRecovery = verification
+            val conflictDetected = !verification.signingMatch
+            val savedPath =
+              if (conflictDetected) {
+                ApkUpdateManager.saveApkToPublicDownloads(
+                  context = appContext,
+                  apkFile = downloadedFile,
+                  versionName = verification.versionName,
+                )
+              } else {
+                null
+              }
             _appUpdateState.value =
               AppUpdateUiState.ReadyToInstall(
                 sheet = sheet,
                 verification = verification,
                 installerMessage = verification.statusMessage,
-                hasSignatureConflict = !verification.signingMatch,
+                hasSignatureConflict = conflictDetected,
+                savedDownloadsPath = savedPath,
               )
           } else if (sheet.hasPackUpdate && pack != null) {
             _availableUpdateSummary.value = null
@@ -2043,15 +2065,57 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             )
         }
         is ApkInstallLaunchResult.Error -> {
+          val conflict =
+            current.hasSignatureConflict || ApkUpdateManager.isSignatureConflictMessage(launch.message)
           _appUpdateState.value =
             current.copy(
               installerMessage = launch.message,
-              hasSignatureConflict =
-                current.hasSignatureConflict || ApkUpdateManager.isSignatureConflictMessage(launch.message),
+              hasSignatureConflict = conflict,
             )
+          if (conflict) {
+            backupRecoveryApkToDownloadsIfNeeded()
+          }
         }
       }
     }
+  }
+
+  private fun backupRecoveryApkToDownloadsIfNeeded() {
+    viewModelScope.launch {
+      saveRecoveryApkToDownloadsSuspend()
+    }
+  }
+
+  private suspend fun saveRecoveryApkToDownloadsSuspend(): String? {
+    val current = _appUpdateState.value
+    val existingSaved =
+      when (current) {
+        is AppUpdateUiState.ReadyToInstall -> current.savedDownloadsPath
+        is AppUpdateUiState.Error -> current.savedDownloadsPath
+        else -> null
+      }
+    if (!existingSaved.isNullOrBlank()) return existingSaved
+
+    val verification =
+      (current as? AppUpdateUiState.ReadyToInstall)?.verification ?: lastVerifiedApkForRecovery
+        ?: return null
+    val saved =
+      ApkUpdateManager.saveApkToPublicDownloads(
+        context = appContext,
+        apkFile = verification.file,
+        versionName = verification.versionName,
+      ) ?: return null
+
+    when (val nowState = _appUpdateState.value) {
+      is AppUpdateUiState.ReadyToInstall -> {
+        _appUpdateState.value = nowState.copy(savedDownloadsPath = saved)
+      }
+      is AppUpdateUiState.Error -> {
+        _appUpdateState.value = nowState.copy(savedDownloadsPath = saved)
+      }
+      else -> Unit
+    }
+    return saved
   }
 
   fun acknowledgePendingInstallConfirmation() {
@@ -2077,7 +2141,26 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun uninstallOldAppForUpdate() {
-    ApkUpdateManager.openUninstallAppPrompt(appContext)
+    viewModelScope.launch {
+      val savedPath = saveRecoveryApkToDownloadsSuspend()
+      if (!savedPath.isNullOrBlank()) {
+        Toast
+          .makeText(
+            appContext,
+            "Update saved in $savedPath. After uninstalling, open Downloads and tap the APK to install.",
+            Toast.LENGTH_LONG,
+          )
+          .show()
+      }
+      ApkUpdateManager.openUninstallAppPrompt(
+        context = appContext,
+        openDownloadsUnderneath = !savedPath.isNullOrBlank(),
+      )
+    }
+  }
+
+  fun openDownloadsForUpdate() {
+    ApkUpdateManager.openDownloadsFolder(appContext)
   }
 
   fun openAppInfoForUpdate() {

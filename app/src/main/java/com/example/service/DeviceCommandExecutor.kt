@@ -40,6 +40,60 @@ data class CommandExecutionResult(
 )
 
 class DeviceCommandExecutor(private val context: Context) {
+  private data class CachedLauncherApp(
+    val label: String,
+    val labelLower: String,
+    val packageName: String,
+  )
+
+  @Volatile private var cachedLauncherApps: List<CachedLauncherApp> = emptyList()
+  @Volatile private var cachedLauncherTimestampMs: Long = 0L
+
+  private fun startActivityFast(intent: Intent) {
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val a11yCtx = AmAccessibilityService.instance
+    if (a11yCtx != null) {
+      try {
+        a11yCtx.startActivity(intent)
+        return
+      } catch (_: Exception) {
+      }
+    }
+    context.startActivity(intent)
+  }
+
+  private fun getLauncherAppsCached(forceRefresh: Boolean = false): List<CachedLauncherApp> {
+    val now = System.currentTimeMillis()
+    val existing = cachedLauncherApps
+    if (!forceRefresh && existing.isNotEmpty() && (now - cachedLauncherTimestampMs) < 60_000L) {
+      return existing
+    }
+    val pm = context.packageManager
+    val mainIntent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
+    val activities = pm.queryIntentActivities(mainIntent, 0)
+    val built =
+      activities
+        .map { info ->
+          val label = info.loadLabel(pm).toString().trim()
+          CachedLauncherApp(
+            label = label,
+            labelLower = label.lowercase(),
+            packageName = info.activityInfo.packageName,
+          )
+        }
+        .distinctBy { it.packageName }
+        .sortedBy { it.labelLower }
+    cachedLauncherApps = built
+    cachedLauncherTimestampMs = now
+    return built
+  }
+
+  fun warmUpAppCache() {
+    if (cachedLauncherApps.isEmpty()) {
+      runCatching { getLauncherAppsCached() }
+    }
+  }
+
   fun readBatteryStatus(): BatteryStatus {
     val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
     val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.coerceIn(0, 100) ?: 100
@@ -98,15 +152,9 @@ class DeviceCommandExecutor(private val context: Context) {
   }
 
   fun listInstalledAppSummaries(limit: Int = 90): String {
-    val pm = context.packageManager
-    val mainIntent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
-    val activities = pm.queryIntentActivities(mainIntent, 0)
-    return activities
-      .map { info -> info.loadLabel(pm).toString().trim() to info.activityInfo.packageName }
-      .distinctBy { it.second }
-      .sortedBy { it.first.lowercase() }
+    return getLauncherAppsCached()
       .take(limit)
-      .joinToString(", ") { (label, pkg) -> "$label ($pkg)" }
+      .joinToString(", ") { "${it.label} (${it.packageName})" }
   }
 
   fun execute(action: DeviceAction): CommandExecutionResult {
@@ -182,29 +230,28 @@ class DeviceCommandExecutor(private val context: Context) {
 
   fun launchInstalledApp(rawQuery: String): CommandExecutionResult {
     val cleanQuery = normalizeAppQuery(rawQuery)
+    if (cleanQuery.isBlank()) {
+      return CommandExecutionResult(
+        handled = false,
+        actionLabel = "App name missing",
+        assistantNote = "No app name was provided to launch.",
+      )
+    }
     val pm = context.packageManager
-    val mainIntent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
-    val activities = pm.queryIntentActivities(mainIntent, 0)
 
-    val match =
-      activities.firstOrNull { info ->
-        info.loadLabel(pm).toString().lowercase() == cleanQuery
-      }
-        ?: activities.firstOrNull { info ->
-          info.loadLabel(pm).toString().lowercase().startsWith(cleanQuery)
-        }
-        ?: activities.firstOrNull { info ->
-          val label = info.loadLabel(pm).toString().lowercase()
-          val pkg = info.activityInfo.packageName.lowercase()
-          label.contains(cleanQuery) || cleanQuery.contains(label) || pkg.contains(cleanQuery)
-        }
-
-    if (match != null) {
-      val launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
+    // 1. Fast-path well-known packages (< 2ms, zero launcher scan)
+    val quickPackages = knownPackagesForQuery(cleanQuery)
+    for (pkg in quickPackages) {
+      val launch = pm.getLaunchIntentForPackage(pkg)
       if (launch != null) {
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-        context.startActivity(launch)
-        val appName = match.loadLabel(pm).toString()
+        launch.addFlags(
+          Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED or
+            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+        )
+        startActivityFast(launch)
+        val appName =
+          cachedLauncherApps.firstOrNull { it.packageName == pkg }?.label ?: rawQuery.trim()
         return CommandExecutionResult(
           handled = true,
           actionLabel = "Opened $appName",
@@ -213,31 +260,27 @@ class DeviceCommandExecutor(private val context: Context) {
       }
     }
 
-    val fallbackPackages =
-      when {
-        cleanQuery.contains("play store") || cleanQuery.contains("playstore") -> listOf("com.android.vending")
-        cleanQuery.contains("whatsapp") -> listOf("com.whatsapp", "com.whatsapp.w4b")
-        cleanQuery.contains("youtube") -> listOf("com.google.android.youtube")
-        cleanQuery.contains("chrome") -> listOf("com.android.chrome")
-        cleanQuery.contains("google") -> listOf("com.google.android.googlequicksearchbox", "com.android.chrome")
-        cleanQuery.contains("instagram") -> listOf("com.instagram.android")
-        cleanQuery.contains("telegram") -> listOf("org.telegram.messenger", "org.telegram.messenger.web")
-        cleanQuery.contains("facebook") -> listOf("com.facebook.katana", "com.facebook.lite")
-        cleanQuery.contains("maps") -> listOf("com.google.android.apps.maps")
-        cleanQuery.contains("gmail") -> listOf("com.google.android.gm")
-        cleanQuery.contains("settings") -> listOf("com.android.settings")
-        else -> emptyList()
-      }
-    for (pkg in fallbackPackages) {
-      val launch = pm.getLaunchIntentForPackage(pkg)
+    // 2. Match against cached launcher list (rebuild once if cache missed or fresh install)
+    var apps = getLauncherAppsCached()
+    var match = findBestCachedMatch(apps, cleanQuery)
+    if (match == null) {
+      apps = getLauncherAppsCached(forceRefresh = true)
+      match = findBestCachedMatch(apps, cleanQuery)
+    }
+
+    if (match != null) {
+      val launch = pm.getLaunchIntentForPackage(match.packageName)
       if (launch != null) {
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
-        context.startActivity(launch)
-        val appName = rawQuery.trim()
+        launch.addFlags(
+          Intent.FLAG_ACTIVITY_NEW_TASK or
+            Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED or
+            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+        )
+        startActivityFast(launch)
         return CommandExecutionResult(
           handled = true,
-          actionLabel = "Opened $appName",
-          assistantNote = "Launched $appName on the device.",
+          actionLabel = "Opened ${match.label}",
+          assistantNote = "Launched ${match.label} on the device.",
         )
       }
     }
@@ -247,6 +290,96 @@ class DeviceCommandExecutor(private val context: Context) {
       actionLabel = "App not found: $rawQuery",
       assistantNote = "Could not find an installed launcher app matching \"$rawQuery\".",
     )
+  }
+
+  private fun findBestCachedMatch(apps: List<CachedLauncherApp>, cleanQuery: String): CachedLauncherApp? {
+    return apps.firstOrNull { it.labelLower == cleanQuery }
+      ?: apps.firstOrNull { it.labelLower.startsWith(cleanQuery) }
+      ?: apps.firstOrNull {
+        it.labelLower.contains(cleanQuery) ||
+          cleanQuery.contains(it.labelLower) ||
+          it.packageName.lowercase().contains(cleanQuery)
+      }
+  }
+
+  private fun knownPackagesForQuery(cleanQuery: String): List<String> {
+    return when {
+      cleanQuery.contains("play store") || cleanQuery.contains("playstore") -> listOf("com.android.vending")
+      cleanQuery.contains("whatsapp") -> listOf("com.whatsapp", "com.whatsapp.w4b")
+      cleanQuery.contains("youtube") -> listOf("com.google.android.youtube")
+      cleanQuery.contains("chrome") -> listOf("com.android.chrome")
+      cleanQuery == "google" -> listOf("com.google.android.googlequicksearchbox", "com.android.chrome")
+      cleanQuery.contains("instagram") -> listOf("com.instagram.android")
+      cleanQuery.contains("telegram") -> listOf("org.telegram.messenger", "org.telegram.messenger.web")
+      cleanQuery.contains("facebook") -> listOf("com.facebook.katana", "com.facebook.lite")
+      cleanQuery.contains("maps") -> listOf("com.google.android.apps.maps")
+      cleanQuery.contains("gmail") -> listOf("com.google.android.gm")
+      cleanQuery == "settings" || cleanQuery == "android settings" -> listOf("com.android.settings")
+      cleanQuery.contains("tiktok") -> listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill")
+      cleanQuery.contains("snapchat") -> listOf("com.snapchat.android")
+      cleanQuery.contains("spotify") -> listOf("com.spotify.music")
+      cleanQuery.contains("photos") || cleanQuery.contains("gallery") ->
+        listOf("com.google.android.apps.photos", "com.miui.gallery", "com.sec.android.gallery3d")
+      else -> emptyList()
+    }
+  }
+
+  fun findLaunchableAppFromGoal(goal: String): String? {
+    val text = goal.trim()
+    if (text.isEmpty()) return null
+    val lower = text.lowercase()
+
+    // Explicit app aliases mentioned with open/in-app context for instant pre-launch on Step 0
+    val explicitOpenMatch =
+      Regex(
+        """^(?:(?:open|launch|start|kholo|اوپن\s+کرو|کھولو)\s+([a-z0-9 ._-]{2,28})|([a-z0-9 ._-]{2,28})\s+(?:open\s+karo|open\s+karke|khol\s+kar|khol\s+ke|kholo|khol\s+do|mein|me|par|pe))""",
+        RegexOption.IGNORE_CASE,
+      ).find(text)
+    val candidatePhrase =
+      (explicitOpenMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        ?: explicitOpenMatch?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() })
+        ?.trim()
+    if (!candidatePhrase.isNullOrBlank()) {
+      val norm = normalizeAppQuery(candidatePhrase)
+      if (knownPackagesForQuery(norm).isNotEmpty()) return candidatePhrase
+      val apps = getLauncherAppsCached()
+      val matched = findBestCachedMatch(apps, norm)
+      if (matched != null) return matched.label
+    }
+
+    val aliasHints =
+      listOf(
+        "play store" to "Play Store",
+        "playstore" to "Play Store",
+        "پلے اسٹور" to "Play Store",
+        "پلے سٹور" to "Play Store",
+        "whatsapp" to "WhatsApp",
+        "واٹس ایپ" to "WhatsApp",
+        "واٹساپ" to "WhatsApp",
+        "youtube" to "YouTube",
+        "یوٹیوب" to "YouTube",
+        "instagram" to "Instagram",
+        "انسٹاگرام" to "Instagram",
+        "chrome" to "Chrome",
+        "کروم" to "Chrome",
+        "facebook" to "Facebook",
+        "فیس بک" to "Facebook",
+        "telegram" to "Telegram",
+        "ٹیلیگرام" to "Telegram",
+        "gmail" to "Gmail",
+        "جی میل" to "Gmail",
+        "tiktok" to "TikTok",
+        "ٹک ٹاک" to "TikTok",
+        "spotify" to "Spotify",
+        "maps" to "Maps",
+        "میپس" to "Maps",
+      )
+    for ((needle, canonical) in aliasHints) {
+      if (lower.contains(needle) || text.contains(needle)) {
+        return canonical
+      }
+    }
+    return null
   }
 
   private fun normalizeAppQuery(rawQuery: String): String {
@@ -285,7 +418,7 @@ class DeviceCommandExecutor(private val context: Context) {
     return try {
       val intent =
         Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      context.startActivity(intent)
+      startActivityFast(intent)
       CommandExecutionResult(true, "Opened Camera", "Opened the device Camera.")
     } catch (_: Exception) {
       launchInstalledApp("Camera")
@@ -297,7 +430,7 @@ class DeviceCommandExecutor(private val context: Context) {
       val intent =
         Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALCULATOR)
           .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      context.startActivity(intent)
+      startActivityFast(intent)
       CommandExecutionResult(true, "Opened Calculator", "Opened the Calculator app.")
     } catch (_: Exception) {
       launchInstalledApp("Calculator")
@@ -307,7 +440,7 @@ class DeviceCommandExecutor(private val context: Context) {
   private fun openDialer(): CommandExecutionResult {
     return try {
       val intent = Intent(Intent.ACTION_DIAL).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      context.startActivity(intent)
+      startActivityFast(intent)
       CommandExecutionResult(true, "Opened Dialer", "Opened the Phone Dialer.")
     } catch (_: Exception) {
       launchInstalledApp("Phone")
@@ -316,7 +449,7 @@ class DeviceCommandExecutor(private val context: Context) {
 
   private fun openLocationSettings(): CommandExecutionResult {
     return try {
-      context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      startActivityFast(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
       CommandExecutionResult(true, "Opened Location Settings", "Opened device Location settings.")
     } catch (e: Exception) {
       CommandExecutionResult(false, "Location settings unavailable", "Could not open Location settings: ${e.localizedMessage}")
@@ -326,11 +459,11 @@ class DeviceCommandExecutor(private val context: Context) {
   private fun openBatterySettings(): CommandExecutionResult {
     return try {
       val intent = Intent(Intent.ACTION_POWER_USAGE_SUMMARY).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      context.startActivity(intent)
+      startActivityFast(intent)
       CommandExecutionResult(true, "Opened Battery Settings", "Opened device Battery settings.")
     } catch (_: Exception) {
       try {
-        context.startActivity(Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        startActivityFast(Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         CommandExecutionResult(true, "Opened Battery Settings", "Opened device Battery Saver settings.")
       } catch (e: Exception) {
         CommandExecutionResult(false, "Battery settings unavailable", "Could not open Battery settings: ${e.localizedMessage}")
@@ -340,20 +473,12 @@ class DeviceCommandExecutor(private val context: Context) {
 
   private fun openAppDetailsSettings(appQuery: String): CommandExecutionResult {
     val cleanQuery = normalizeAppQuery(appQuery)
-    val pm = context.packageManager
     val targetPkg =
       if (cleanQuery.isBlank() || cleanQuery == "amy" || cleanQuery == "amy ai") {
         context.packageName
       } else {
-        val mainIntent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
-        pm.queryIntentActivities(mainIntent, 0)
-          .firstOrNull { info ->
-            val label = info.loadLabel(pm).toString().lowercase()
-            val pkg = info.activityInfo.packageName.lowercase()
-            label == cleanQuery || label.contains(cleanQuery) || pkg.contains(cleanQuery)
-          }
-          ?.activityInfo
-          ?.packageName
+        knownPackagesForQuery(cleanQuery).firstOrNull { context.packageManager.getLaunchIntentForPackage(it) != null }
+          ?: findBestCachedMatch(getLauncherAppsCached(), cleanQuery)?.packageName
       }
 
     if (targetPkg.isNullOrBlank()) {
@@ -368,7 +493,7 @@ class DeviceCommandExecutor(private val context: Context) {
       val intent =
         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$targetPkg"))
           .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      context.startActivity(intent)
+      startActivityFast(intent)
       CommandExecutionResult(true, "Opened $appQuery Settings", "Opened Android App Settings for $appQuery.")
     } catch (e: Exception) {
       CommandExecutionResult(false, "App settings error", "Could not open app settings: ${e.localizedMessage}")
@@ -395,7 +520,7 @@ class DeviceCommandExecutor(private val context: Context) {
       val uri = if (number != null) Uri.parse("tel:$number") else Uri.parse("tel:")
       val action = if (canCallDirect && number != null) Intent.ACTION_CALL else Intent.ACTION_DIAL
       val intent = Intent(action, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      context.startActivity(intent)
+      startActivityFast(intent)
       val display = number ?: target
       val verb = if (action == Intent.ACTION_CALL) "Calling" else "Dialer opened for"
       CommandExecutionResult(
@@ -450,7 +575,7 @@ class DeviceCommandExecutor(private val context: Context) {
           if (message.isNotBlank()) putExtra("sms_body", message)
           addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-      context.startActivity(intent)
+      startActivityFast(intent)
       CommandExecutionResult(
         handled = true,
         actionLabel = "SMS composer for $target",
@@ -472,7 +597,7 @@ class DeviceCommandExecutor(private val context: Context) {
       }
     return try {
       val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      context.startActivity(intent)
+      startActivityFast(intent)
       val note =
         if (!resolvedNumber.isNullOrBlank()) {
           "Opened WhatsApp chat for $target ($resolvedNumber) with message \"$message\" ready to send."
@@ -818,7 +943,7 @@ class DeviceCommandExecutor(private val context: Context) {
           SystemPanelType.SETTINGS_MAIN -> Intent(Settings.ACTION_SETTINGS)
         }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
-      context.startActivity(intent)
+      startActivityFast(intent)
       val label = panel.name.lowercase().replace('_', ' ')
       CommandExecutionResult(true, "Opened $label panel", "Opened system $label settings panel.")
     } catch (e: Exception) {
@@ -854,7 +979,7 @@ class DeviceCommandExecutor(private val context: Context) {
       val url =
         if (onYouTube) "https://www.youtube.com/results?search_query=${Uri.encode(query)}"
         else "https://www.google.com/search?q=${Uri.encode(query)}"
-      context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      startActivityFast(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
       val target = if (onYouTube) "YouTube" else "Google"
       CommandExecutionResult(true, "$target search: $query", "Opened $target search results for \"$query\".")
     } catch (e: Exception) {
@@ -870,7 +995,7 @@ class DeviceCommandExecutor(private val context: Context) {
           putExtra(CalendarContract.Events.TITLE, title)
           addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-      context.startActivity(intent)
+      startActivityFast(intent)
       CommandExecutionResult(true, "Calendar: $title", "Opened Calendar to add \"$title\".")
     } catch (e: Exception) {
       CommandExecutionResult(false, "Calendar unavailable", "No Calendar app available.")

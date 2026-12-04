@@ -61,6 +61,9 @@ jobs:
           KEYSTORE_PATH="./debug.keystore"
           if [ -f "$KEYSTORE_PATH" ]; then
             echo "Debug keystore already exists at $KEYSTORE_PATH."
+          elif [ -f "./debug.keystore.base64" ]; then
+            base64 -d "./debug.keystore.base64" > "$KEYSTORE_PATH"
+            echo "Restored consistent debug keystore from debug.keystore.base64."
           else
             if [ -z "${JAVA_HOME:-}" ] || [ ! -x "${JAVA_HOME}/bin/keytool" ]; then
               echo "::error::keytool from configured Java 17 installation was not found under JAVA_HOME."

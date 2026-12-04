@@ -1,6 +1,8 @@
 package com.example.data
 
+import android.app.DownloadManager
 import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
@@ -8,6 +10,8 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.example.service.ApkInstallReceiver
@@ -331,7 +335,7 @@ object ApkUpdateManager {
         if (signingMatch) {
           "Verified APK v$verName ($verCode) • SHA-256 ${actualSha256.take(12)}…"
         } else {
-          "Signing key mismatch: your installed build was signed with an older temporary key. Uninstall the old app first, then install this new build from GitHub once — all future updates will install directly inside AMY AI."
+          "Signing key mismatch with older build. Your update APK is saved in Downloads so you can uninstall the old app without losing it or re-downloading."
         }
 
       ApkVerificationResult(
@@ -361,10 +365,21 @@ object ApkUpdateManager {
     context.startActivity(intent)
   }
 
-  fun openUninstallAppPrompt(context: Context) {
+  fun openUninstallAppPrompt(context: Context, openDownloadsUnderneath: Boolean = false) {
     val uninstallIntent =
       Intent(Intent.ACTION_DELETE, Uri.parse("package:${context.packageName}"))
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    if (openDownloadsUnderneath) {
+      val downloadsIntent =
+        Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      val bothLaunched =
+        runCatching {
+          context.startActivity(downloadsIntent)
+          context.startActivity(uninstallIntent)
+        }.isSuccess
+      if (bothLaunched) return
+    }
     val launched = runCatching { context.startActivity(uninstallIntent) }.isSuccess
     if (!launched) {
       openAppInfoSettings(context)
@@ -376,6 +391,65 @@ object ApkUpdateManager {
       Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     runCatching { context.startActivity(intent) }
+  }
+
+  suspend fun saveApkToPublicDownloads(
+    context: Context,
+    apkFile: File,
+    versionName: String,
+  ): String? =
+    withContext(Dispatchers.IO) {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@withContext null
+      if (!apkFile.exists() || apkFile.length() < 1024L) return@withContext null
+      val safeVersion =
+        versionName
+          .trim()
+          .ifBlank { "latest" }
+          .replace(Regex("""[^A-Za-z0-9._-]"""), "_")
+      val displayName = "AMY-AI-v$safeVersion.apk"
+      val resolver = context.contentResolver
+      runCatching {
+        resolver.delete(
+          MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+          "${MediaStore.Downloads.DISPLAY_NAME} = ?",
+          arrayOf(displayName),
+        )
+      }
+      val values =
+        ContentValues().apply {
+          put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+          put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
+          put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+          put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+      val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return@withContext null
+      try {
+        resolver.openOutputStream(uri)?.use { out ->
+          FileInputStream(apkFile).use { input ->
+            input.copyTo(out, bufferSize = 32 * 1024)
+            out.flush()
+          }
+        } ?: throw IllegalStateException("Unable to open Downloads output stream")
+        val doneValues =
+          ContentValues().apply {
+            put(MediaStore.Downloads.IS_PENDING, 0)
+          }
+        resolver.update(uri, doneValues, null, null)
+        "Downloads/$displayName"
+      } catch (_: Throwable) {
+        runCatching { resolver.delete(uri, null, null) }
+        null
+      }
+    }
+
+  fun openDownloadsFolder(context: Context) {
+    val intent =
+      Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val launched = runCatching { context.startActivity(intent) }.isSuccess
+    if (!launched) {
+      openAppInfoSettings(context)
+    }
   }
 
   fun openUrlInBrowser(context: Context, url: String) {

@@ -168,9 +168,12 @@ class AmAccessibilityService : AccessibilityService() {
         return true
       }
       var hasFocusedPassword = false
-      traverseNodes(root) { node ->
+      traverseNodesUntil(root) { node ->
         if (node.isPassword && (node.isFocused || node.isAccessibilityFocused)) {
           hasFocusedPassword = true
+          true
+        } else {
+          false
         }
       }
       if (hasFocusedPassword) return true
@@ -178,7 +181,7 @@ class AmAccessibilityService : AccessibilityService() {
     return false
   }
 
-  fun captureScreenSnapshot(maxNodes: Int = 150): ScreenSnapshot? {
+  fun captureScreenSnapshot(maxNodes: Int = 110): ScreenSnapshot? {
     val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
     if (km?.isKeyguardLocked == true) {
       return ScreenSnapshot(
@@ -199,9 +202,9 @@ class AmAccessibilityService : AccessibilityService() {
 
     for (root in roots) {
       if (snapshots.size >= maxNodes) break
-      traverseNodes(root) { node ->
-        if (snapshots.size >= maxNodes) return@traverseNodes
-        if (!node.isVisibleToUser) return@traverseNodes
+      traverseNodesUntil(root) { node ->
+        if (snapshots.size >= maxNodes) return@traverseNodesUntil true
+        if (!node.isVisibleToUser) return@traverseNodesUntil false
         if (node.isPassword && (node.isFocused || node.isAccessibilityFocused)) {
           protectedScreen = true
         }
@@ -220,11 +223,11 @@ class AmAccessibilityService : AccessibilityService() {
         val isScrollable = node.isScrollable
 
         val hasReadableIdentity = text.isNotEmpty() || desc.isNotEmpty() || hint.isNotEmpty() || isEditable
-        if (!hasReadableIdentity && !isClickable) return@traverseNodes
+        if (!hasReadableIdentity && !isClickable) return@traverseNodesUntil false
 
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
-        if (bounds.width() <= 0 || bounds.height() <= 0) return@traverseNodes
+        if (bounds.width() <= 0 || bounds.height() <= 0) return@traverseNodesUntil false
 
         val classSimple = node.className?.toString()?.substringAfterLast('.').orEmpty()
         val roleTag =
@@ -253,6 +256,7 @@ class AmAccessibilityService : AccessibilityService() {
             checked = checkedState,
           ),
         )
+        snapshots.size >= maxNodes
       }
     }
 
@@ -339,8 +343,8 @@ class AmAccessibilityService : AccessibilityService() {
     val roots = collectInteractiveRoots()
     for (root in roots) {
       var clicked = false
-      traverseNodes(root) { node ->
-        if (clicked || !node.isVisibleToUser) return@traverseNodes
+      traverseNodesUntil(root) { node ->
+        if (!node.isVisibleToUser) return@traverseNodesUntil false
         val rect = Rect()
         node.getBoundsInScreen(rect)
         if (rect == targetSnap.bounds) {
@@ -351,8 +355,10 @@ class AmAccessibilityService : AccessibilityService() {
           val actionNode = clickableNode ?: node
           if (actionNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
             clicked = true
+            return@traverseNodesUntil true
           }
         }
+        false
       }
       if (clicked) return true
     }
@@ -452,8 +458,8 @@ class AmAccessibilityService : AccessibilityService() {
     if (cleanHint.isNotEmpty()) {
       for (root in roots) {
         if (targetNode != null) break
-        traverseNodes(root) { node ->
-          if (targetNode == null && node.isEditable && node.isVisibleToUser) {
+        traverseNodesUntil(root) { node ->
+          if (node.isEditable && node.isVisibleToUser) {
             val nodeText = node.text?.toString()?.lowercase().orEmpty()
             val nodeDesc = node.contentDescription?.toString()?.lowercase().orEmpty()
             val hintText =
@@ -470,8 +476,10 @@ class AmAccessibilityService : AccessibilityService() {
                 viewId.contains(cleanHint)
             ) {
               targetNode = node
+              return@traverseNodesUntil true
             }
           }
+          false
         }
       }
     }
@@ -489,9 +497,12 @@ class AmAccessibilityService : AccessibilityService() {
     if (targetNode == null) {
       for (root in roots) {
         if (targetNode != null) break
-        traverseNodes(root) { node ->
-          if (targetNode == null && node.isEditable && node.isVisibleToUser) {
+        traverseNodesUntil(root) { node ->
+          if (node.isEditable && node.isVisibleToUser) {
             targetNode = node
+            true
+          } else {
+            false
           }
         }
       }
@@ -525,17 +536,88 @@ class AmAccessibilityService : AccessibilityService() {
       }
       if (!submitted) {
         submitted =
-          tapByTextOrDesc("Send") ||
-            tapByTextOrDesc("بھیجیں") ||
-            tapByTextOrDesc("Search") ||
-            tapByTextOrDesc("Go") ||
-            tapByTextOrDesc("Submit") ||
-            tapByTextOrDesc("Done") ||
-            tapByTextOrDesc("Next")
+          tapFirstMatchingAny(
+            listOf("send", "بھیجیں", "search", "go", "submit", "done", "next"),
+          )
       }
       return submitted || typed
     }
     return typed
+  }
+
+  private fun tapFirstMatchingAny(cleanTargets: List<String>): Boolean {
+    if (cleanTargets.isEmpty()) return false
+    val roots = collectInteractiveRoots()
+    if (roots.isEmpty()) return false
+    val exactMatches = mutableListOf<AccessibilityNodeInfo>()
+    val prefixMatches = mutableListOf<AccessibilityNodeInfo>()
+    val partialMatches = mutableListOf<AccessibilityNodeInfo>()
+
+    for (root in roots) {
+      traverseNodes(root) { node ->
+        if (!node.isVisibleToUser || node.isEditable) return@traverseNodes
+        val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+        val hint =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            node.hintText?.toString()?.trim()?.lowercase().orEmpty()
+          } else {
+            ""
+          }
+        val viewId = node.viewIdResourceName?.substringAfterLast('/')?.trim()?.lowercase().orEmpty()
+        for (target in cleanTargets) {
+          when {
+            text == target || desc == target || hint == target -> {
+              exactMatches.add(node)
+              return@traverseNodes
+            }
+            text.startsWith(target) || desc.startsWith(target) || hint.startsWith(target) -> {
+              prefixMatches.add(node)
+              return@traverseNodes
+            }
+            text.contains(target) || desc.contains(target) || hint.contains(target) || viewId.contains(target) -> {
+              partialMatches.add(node)
+              return@traverseNodes
+            }
+          }
+        }
+      }
+    }
+
+    val candidates =
+      when {
+        exactMatches.isNotEmpty() -> exactMatches
+        prefixMatches.isNotEmpty() -> prefixMatches
+        else -> partialMatches
+      }
+    if (candidates.isEmpty()) return false
+
+    val chosen =
+      candidates.firstOrNull { node ->
+        var p: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (p != null && depth < 4) {
+          if (p.isClickable) return@firstOrNull true
+          p = p.parent
+          depth++
+        }
+        false
+      } ?: candidates.first()
+
+    var clickableNode: AccessibilityNodeInfo? = chosen
+    while (clickableNode != null && !clickableNode.isClickable) {
+      clickableNode = clickableNode.parent
+    }
+    val actionTarget = clickableNode ?: chosen
+    if (actionTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+
+    val rect = Rect()
+    chosen.getBoundsInScreen(rect)
+    return if (!rect.isEmpty) {
+      performTapGesture(rect.centerX().toFloat(), rect.centerY().toFloat())
+    } else {
+      false
+    }
   }
 
   fun copyTextFromScreen(query: String = ""): String? {
@@ -544,13 +626,15 @@ class AmAccessibilityService : AccessibilityService() {
     var matchedText: String? = null
     for (root in roots) {
       if (matchedText != null) break
-      traverseNodes(root) { node ->
-        if (matchedText != null || !node.isVisibleToUser || node.isPassword) return@traverseNodes
+      traverseNodesUntil(root) { node ->
+        if (!node.isVisibleToUser || node.isPassword) return@traverseNodesUntil false
         val txt = node.text?.toString()?.trim().orEmpty()
-        if (txt.isEmpty()) return@traverseNodes
+        if (txt.isEmpty()) return@traverseNodesUntil false
         if (cleanQuery.isEmpty() || txt.lowercase().contains(cleanQuery)) {
           matchedText = txt
+          return@traverseNodesUntil true
         }
+        false
       }
     }
     val copied = matchedText ?: return null
@@ -579,15 +663,17 @@ class AmAccessibilityService : AccessibilityService() {
     var scrolled = false
     for (root in collectInteractiveRoots()) {
       if (scrolled) break
-      traverseNodes(root) { node ->
-        if (!scrolled && node.isScrollable && node.isVisibleToUser) {
+      traverseNodesUntil(root) { node ->
+        if (node.isScrollable && node.isVisibleToUser) {
           val action =
             if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
             else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
           if (node.performAction(action)) {
             scrolled = true
+            return@traverseNodesUntil true
           }
         }
+        false
       }
     }
     if (scrolled) return true
@@ -602,7 +688,7 @@ class AmAccessibilityService : AccessibilityService() {
   private fun performTapGesture(x: Float, y: Float): Boolean {
     if (x < 0f || y < 0f) return false
     val path = Path().apply { moveTo(x, y) }
-    val stroke = GestureDescription.StrokeDescription(path, 0L, 45L)
+    val stroke = GestureDescription.StrokeDescription(path, 0L, 25L)
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
     return dispatchGesture(gesture, null, null)
   }
@@ -613,7 +699,7 @@ class AmAccessibilityService : AccessibilityService() {
         moveTo(startX, startY)
         lineTo(endX, endY)
       }
-    val stroke = GestureDescription.StrokeDescription(path, 0L, 200L)
+    val stroke = GestureDescription.StrokeDescription(path, 0L, 120L)
     val gesture = GestureDescription.Builder().addStroke(stroke).build()
     return dispatchGesture(gesture, null, null)
   }
@@ -627,17 +713,29 @@ class AmAccessibilityService : AccessibilityService() {
   fun openNotificationShade(): Boolean = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
 
   private fun traverseNodes(root: AccessibilityNodeInfo, visitor: (AccessibilityNodeInfo) -> Unit) {
+    traverseNodesUntil(root) { node ->
+      visitor(node)
+      false
+    }
+  }
+
+  private fun traverseNodesUntil(
+    root: AccessibilityNodeInfo,
+    maxVisit: Int = 550,
+    visitor: (AccessibilityNodeInfo) -> Boolean,
+  ): Boolean {
     val queue = ArrayDeque<AccessibilityNodeInfo>()
     queue.add(root)
     var visited = 0
-    while (queue.isNotEmpty() && visited < 550) {
+    while (queue.isNotEmpty() && visited < maxVisit) {
       val current = queue.removeFirst()
       visited++
-      visitor(current)
+      if (visitor(current)) return true
       for (i in 0 until current.childCount) {
         current.getChild(i)?.let { queue.add(it) }
       }
     }
+    return false
   }
 
   companion object {

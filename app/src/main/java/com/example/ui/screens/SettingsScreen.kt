@@ -170,6 +170,7 @@ fun SettingsScreen(
   onOpenUnknownSourcesSettings: () -> Unit,
   onUninstallOldApp: () -> Unit = {},
   onOpenAppInfo: () -> Unit = {},
+  onOpenDownloads: () -> Unit = {},
   onOpenReleaseInBrowser: (String) -> Unit = {},
   onCompleteReadyInstall: () -> Unit,
   onDismissUpdateSheet: () -> Unit,
@@ -1376,6 +1377,13 @@ fun SettingsScreen(
                 )
               }
               if (conflict) {
+                if (!appUpdateState.savedDownloadsPath.isNullOrBlank()) {
+                  Text(
+                    text = "Saved safely to ${appUpdateState.savedDownloadsPath}. Uninstall the old build, then tap that APK in Downloads (no re-download needed).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = EmeraldAccent,
+                  )
+                }
                 Row(
                   modifier = Modifier.fillMaxWidth(),
                   horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1386,6 +1394,13 @@ fun SettingsScreen(
                     modifier = Modifier.weight(1f).height(44.dp).testTag("settings_uninstall_old_app_button"),
                   ) {
                     Text("Uninstall Old", color = AmberTrial, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                  }
+                  OutlinedButton(
+                    onClick = onOpenDownloads,
+                    border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.7f)),
+                    modifier = Modifier.weight(1f).height(44.dp).testTag("settings_open_downloads_button"),
+                  ) {
+                    Text("Downloads", color = EmeraldAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                   }
                   OutlinedButton(
                     onClick = onOpenAppInfo,
@@ -1554,11 +1569,13 @@ fun SettingsScreen(
             installerMessage = null,
             needsUnknownSourcesPermission = false,
             hasSignatureConflict = false,
+            savedDownloadsPath = null,
             onLater = onDismissUpdateSheet,
             onCancelDownload = {},
             onOpenUnknownSources = {},
             onUninstallOldApp = onUninstallOldApp,
             onOpenAppInfo = onOpenAppInfo,
+            onOpenDownloads = onOpenDownloads,
             onOpenReleaseInBrowser = {
               onOpenReleaseInBrowser(appUpdateState.sheet.latestRelease?.htmlUrl.orEmpty())
             },
@@ -1578,11 +1595,13 @@ fun SettingsScreen(
             installerMessage = null,
             needsUnknownSourcesPermission = false,
             hasSignatureConflict = false,
+            savedDownloadsPath = null,
             onLater = onDismissUpdateSheet,
             onCancelDownload = onCancelApkDownload,
             onOpenUnknownSources = {},
             onUninstallOldApp = onUninstallOldApp,
             onOpenAppInfo = onOpenAppInfo,
+            onOpenDownloads = onOpenDownloads,
             onOpenReleaseInBrowser = {
               onOpenReleaseInBrowser(appUpdateState.sheet.latestRelease?.htmlUrl.orEmpty())
             },
@@ -1605,11 +1624,13 @@ fun SettingsScreen(
               appUpdateState.hasSignatureConflict ||
                 (appUpdateState.verification?.signingMatch == false) ||
                 ApkUpdateManager.isSignatureConflictMessage(appUpdateState.installerMessage),
+            savedDownloadsPath = appUpdateState.savedDownloadsPath,
             onLater = onDismissUpdateSheet,
             onCancelDownload = {},
             onOpenUnknownSources = onOpenUnknownSourcesSettings,
             onUninstallOldApp = onUninstallOldApp,
             onOpenAppInfo = onOpenAppInfo,
+            onOpenDownloads = onOpenDownloads,
             onOpenReleaseInBrowser = {
               onOpenReleaseInBrowser(appUpdateState.sheet.latestRelease?.htmlUrl.orEmpty())
             },
@@ -1711,11 +1732,13 @@ private fun UpdateAvailableBottomSheetContent(
   installerMessage: String?,
   needsUnknownSourcesPermission: Boolean,
   hasSignatureConflict: Boolean,
+  savedDownloadsPath: String?,
   onLater: () -> Unit,
   onCancelDownload: () -> Unit,
   onOpenUnknownSources: () -> Unit,
   onUninstallOldApp: () -> Unit,
   onOpenAppInfo: () -> Unit,
+  onOpenDownloads: () -> Unit,
   onOpenReleaseInBrowser: () -> Unit,
   onPrimaryAction: () -> Unit,
 ) {
@@ -1904,16 +1927,38 @@ private fun UpdateAvailableBottomSheetContent(
 
     if (hasSignatureConflict) {
       Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        if (!savedDownloadsPath.isNullOrBlank()) {
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = ObsidianBg,
+            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.6f)),
+            modifier = Modifier.fillMaxWidth().testTag("sheet_saved_downloads_card"),
+          ) {
+            Text(
+              text = "Saved safely in $savedDownloadsPath. After uninstalling the old app, open Downloads and tap the file to install (no GitHub re-download needed).",
+              style = MaterialTheme.typography.bodySmall,
+              color = EmeraldAccent,
+              modifier = Modifier.padding(10.dp),
+            )
+          }
+        }
         Row(
           modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
           OutlinedButton(
             onClick = onUninstallOldApp,
             border = BorderStroke(1.dp, AmberTrial),
             modifier = Modifier.weight(1f).height(46.dp).testTag("sheet_uninstall_old_app_button"),
           ) {
-            Text("Uninstall Old App", color = AmberTrial, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text("Uninstall Old", color = AmberTrial, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+          }
+          OutlinedButton(
+            onClick = onOpenDownloads,
+            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.75f)),
+            modifier = Modifier.weight(1f).height(46.dp).testTag("sheet_open_downloads_button"),
+          ) {
+            Text("Downloads", color = EmeraldAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
           }
           OutlinedButton(
             onClick = onOpenAppInfo,
@@ -1973,13 +2018,16 @@ private fun UpdateAvailableBottomSheetContent(
                 listOf(SkyCyan, ElectricBlue, NeonPurple),
               ),
             )
-            .clickable(enabled = !isUpdating, onClick = onPrimaryAction)
+            .clickable(enabled = !isUpdating) {
+              if (isReady && hasSignatureConflict) onUninstallOldApp() else onPrimaryAction()
+            }
             .testTag(if (isReady && verification != null) "install_new_version_button" else "update_sheet_primary_button"),
       ) {
         Text(
           text =
             when {
               isUpdating -> "DOWNLOADING"
+              isReady && hasSignatureConflict -> "UNINSTALL OLD APP"
               isReady && verification != null -> "INSTALL NEW VERSION"
               isReady -> "DONE"
               else -> "UPDATE NOW"

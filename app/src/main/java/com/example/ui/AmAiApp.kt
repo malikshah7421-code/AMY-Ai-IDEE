@@ -628,6 +628,7 @@ fun AmAiApp(
               onOpenUnknownSourcesSettings = vm::openUnknownSourcesPermission,
               onUninstallOldApp = vm::uninstallOldAppForUpdate,
               onOpenAppInfo = vm::openAppInfoForUpdate,
+              onOpenDownloads = vm::openDownloadsForUpdate,
               onOpenReleaseInBrowser = vm::openReleasePageForUpdate,
               onCompleteReadyInstall = vm::completeReadyInstall,
               onDismissUpdateSheet = vm::dismissUpdateSheet,
@@ -729,9 +730,9 @@ private fun PremiumLicensePopupDialog(
             Text(
               text =
                 if (!isUnlocked) {
-                  "Your 20-minute free trial has ended. Purchase a Premium License Key via WhatsApp (${LicenseManager.SUPPORT_WHATSAPP_NUMBER}) or Email (${LicenseManager.SUPPORT_EMAIL}) and activate below."
+                  "Your 20-minute free trial has ended. Purchase a Premium License Key using the WhatsApp or Email button below and activate here."
                 } else {
-                  "Send your Device UID to purchase a premium key anytime."
+                  "Send your Device UID using the buttons below to purchase a premium key anytime."
                 },
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,

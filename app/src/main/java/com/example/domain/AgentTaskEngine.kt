@@ -190,7 +190,7 @@ class AgentTaskEngine(
           val actionOutcome = executeAgentDecision(decision, confirmed = true)
           history.add("Step ${pending.stepIndex} (Confirmed): ${decision.actionType} ${decision.target} -> $actionOutcome")
           _state.value = _state.value.copy(stepHistory = history.toList())
-          delay(1000L)
+          delay(180L)
           runStepLoop(startStep = pending.stepIndex + 1)
         } catch (e: CancellationException) {
           throw e
@@ -251,12 +251,39 @@ class AgentTaskEngine(
       return
     }
 
-    val installedApps = withContext(Dispatchers.IO) { executor.listInstalledAppSummaries(90) }
+    val installedApps = withContext(Dispatchers.IO) { executor.listInstalledAppSummaries(80) }
+
+    // Instant Step-0 local app pre-launch to skip a slow Step-1 LLM round-trip just for OPEN_APP
+    if (startStep == 1) {
+      val currentPkg = withContext(Dispatchers.Main) { svc.currentForegroundPackage() }
+      val onOurAppOrLauncher =
+        currentPkg.isBlank() ||
+          currentPkg == context.packageName ||
+          currentPkg.contains("launcher", ignoreCase = true) ||
+          currentPkg.contains("quickstep", ignoreCase = true) ||
+          currentPkg.contains("trebuchet", ignoreCase = true)
+      if (onOurAppOrLauncher) {
+        val targetApp = withContext(Dispatchers.IO) { executor.findLaunchableAppFromGoal(activeGoal) }
+        if (!targetApp.isNullOrBlank()) {
+          val quickRes = withContext(Dispatchers.Main) { executor.launchInstalledApp(targetApp) }
+          if (quickRes.handled) {
+            history.add("Step 0 (Instant Launch): OPEN_APP target=\"$targetApp\" -> ${quickRes.assistantNote}")
+            _state.value =
+              _state.value.copy(
+                planSteps = listOf("Opened $targetApp", "Completing: $activeGoal"),
+                stepHistory = history.toList(),
+                statusMessage = "Opened $targetApp — continuing...",
+              )
+            waitForForegroundTransition(svc, currentPkg, maxWaitMs = 750L)
+          }
+        }
+      }
+    }
 
     var lastStepFailed = false
     try {
       for (step in startStep..maxSteps) {
-        val snapshot = withContext(Dispatchers.Main) { svc.captureScreenSnapshot() }
+        val snapshot = withContext(Dispatchers.Main) { svc.captureScreenSnapshot(maxNodes = 95) }
         if (snapshot?.isProtected == true) {
           val lockMsg =
             if (activeLanguage == VoiceLanguage.URDU) {
@@ -271,14 +298,14 @@ class AgentTaskEngine(
         val needsVisualBitmap = snapshot == null || snapshot.nodes.size < 5 || lastStepFailed
         val screenBitmap =
           if (needsVisualBitmap) {
-            runCatching { svc.captureScreenScreenshotBitmap(maxDimension = 540) }.getOrNull()
+            runCatching { svc.captureScreenScreenshotBitmap(maxDimension = 480) }.getOrNull()
           } else {
             null
           }
         val screenText = snapshot?.toPromptText() ?: "Unable to inspect current window."
         val activePkg = snapshot?.packageName.orEmpty()
         val appsForPrompt =
-          if (step == 1 || activePkg.isBlank() || activePkg == context.packageName || activePkg.contains("launcher", ignoreCase = true)) {
+          if ((step == 1 && history.isEmpty()) || activePkg.isBlank() || activePkg == context.packageName || activePkg.contains("launcher", ignoreCase = true)) {
             installedApps
           } else {
             "(Target app active: $activePkg)"
@@ -336,11 +363,11 @@ class AgentTaskEngine(
           history.add("Step $step: ${decision.actionType} target=\"${decision.target}\" -> $outcome")
           _state.value = _state.value.copy(stepHistory = history.toList())
 
-          // Give newly launched apps / URLs time to open and render their foreground window cleanly
+          // Give newly launched apps / URLs brief settle time to render their foreground window cleanly
           if (decision.actionType == "OPEN_APP" || decision.actionType == "OPEN_URL") {
-            waitForForegroundTransition(svc, prevPackage, maxWaitMs = 1200L)
+            waitForForegroundTransition(svc, prevPackage, maxWaitMs = 750L)
           } else {
-            delay(220L)
+            delay(65L)
           }
         } finally {
           screenBitmap?.recycle()
@@ -354,10 +381,19 @@ class AgentTaskEngine(
     } catch (e: CancellationException) {
       throw e
     } catch (t: Throwable) {
-      finishWithOutcome(
-        "Stopped automation due to an error: ${t.localizedMessage ?: "unknown failure"}",
-        success = false,
-      )
+      val cleanReason =
+        t.localizedMessage
+          ?.replace(Regex("\\s+"), " ")
+          ?.trim()
+          ?.take(160)
+          ?: "network or planner error"
+      val errorMsg =
+        if (activeLanguage == VoiceLanguage.URDU) {
+          "کام عارضی خرابی کی وجہ سے رک گیا: $cleanReason"
+        } else {
+          "Stopped automation due to an error: $cleanReason"
+        }
+      finishWithOutcome(errorMsg, success = false)
     }
   }
 
@@ -366,15 +402,15 @@ class AgentTaskEngine(
     previousPkg: String,
     maxWaitMs: Long,
   ) {
-    delay(220L)
-    val deadline = System.currentTimeMillis() + (maxWaitMs - 220L).coerceAtLeast(300L)
+    delay(45L)
+    val deadline = System.currentTimeMillis() + (maxWaitMs - 45L).coerceAtLeast(220L)
     while (System.currentTimeMillis() < deadline) {
       val nowPkg = withContext(Dispatchers.Main) { svc.currentForegroundPackage() }
       if (nowPkg.isNotBlank() && nowPkg != context.packageName && nowPkg != previousPkg) {
-        delay(160L)
+        delay(55L)
         return
       }
-      delay(80L)
+      delay(35L)
     }
   }
 
@@ -430,7 +466,7 @@ class AgentTaskEngine(
                 svc.tapByTextOrDesc("Search") ||
                 svc.tapByTextOrDesc("Message")
             if (focusedTapped) {
-              delay(220L)
+              delay(80L)
               ok = svc.typeIntoField(decision.textInput, fieldHint = decision.target, submitSearch = decision.submit)
             }
           }
@@ -471,7 +507,7 @@ class AgentTaskEngine(
           }
         }
         "WAIT" -> {
-          delay(600L)
+          delay(250L)
           "Waited for UI update"
         }
         "REQUEST_CONFIRMATION" -> {

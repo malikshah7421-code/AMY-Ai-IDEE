@@ -11,6 +11,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
@@ -25,8 +26,15 @@ private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v
 private const val OPENAI_MODELS_URL = "https://api.openai.com/v1/models"
 private const val OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 
+internal class ProviderHttpException(
+  val statusCode: Int,
+  val rawBody: String,
+  message: String,
+) : IllegalStateException(message)
+
 class GeminiAssistantService {
   @Volatile private var cachedGeminiModel: String = "gemini-3.5-flash-lite"
+  @Volatile private var discoveredGeminiModelsCache: List<String> = emptyList()
 
   private fun isOpenAiKey(apiKey: String): Boolean {
     return apiKey.trim().startsWith("sk-")
@@ -146,7 +154,9 @@ class GeminiAssistantService {
       if (ordered.isEmpty()) {
         ordered.addAll(defaultChain)
       }
-      return ordered.toList()
+      val resolved = ordered.toList()
+      discoveredGeminiModelsCache = resolved
+      return resolved
     } finally {
       conn.disconnect()
     }
@@ -435,7 +445,7 @@ class GeminiAssistantService {
     )
   }
 
-  private fun callGeminiJson(
+  private suspend fun callGeminiJson(
     apiKey: String,
     systemPrompt: String,
     prompt: String,
@@ -446,7 +456,7 @@ class GeminiAssistantService {
         put(JSONObject().put("text", prompt))
         if (bitmap != null) {
           val baos = ByteArrayOutputStream()
-          bitmap.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+          bitmap.compress(Bitmap.CompressFormat.JPEG, 70, baos)
           val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
           put(
             JSONObject().put(
@@ -478,52 +488,71 @@ class GeminiAssistantService {
             .put("responseMimeType", "application/json")
             .put("temperature", 0.1),
         )
-    val candidatesToTry = listOf(cachedGeminiModel)
+
+    val tried = linkedSetOf<String>()
+    val initialQueue = ArrayDeque<String>()
+    initialQueue.add(cachedGeminiModel)
+    (discoveredGeminiModelsCache + DEFAULT_FALLBACK_GEMINI_MODELS)
+      .distinct()
+      .filterNot { it.equals(cachedGeminiModel, ignoreCase = true) }
+      .forEach { initialQueue.add(it) }
+
     var lastError: Exception? = null
-    for (candidate in candidatesToTry) {
-      val url = "$GEMINI_BASE_URL/models/$candidate:generateContent"
-      val conn =
-        (URL(url).openConnection() as HttpURLConnection).apply {
-          requestMethod = "POST"
-          doOutput = true
-          connectTimeout = 10_000
-          readTimeout = 18_000
-          setRequestProperty("Content-Type", "application/json")
-          setRequestProperty("x-goog-api-key", apiKey)
+    var discoveredRefreshAttempted = discoveredGeminiModelsCache.isNotEmpty()
+    var attempts = 0
+    val maxAttempts = 6
+
+    while (attempts < maxAttempts) {
+      val candidate =
+        if (initialQueue.isNotEmpty()) {
+          initialQueue.removeFirst()
+        } else if (!discoveredRefreshAttempted) {
+          discoveredRefreshAttempted = true
+          val discovered = runCatching { discoverCandidateGeminiModels(apiKey) }.getOrDefault(emptyList())
+          discovered
+            .filterNot { model -> tried.any { it.equals(model, ignoreCase = true) } }
+            .forEach { initialQueue.add(it) }
+          if (initialQueue.isEmpty()) break
+          initialQueue.removeFirst()
+        } else {
+          break
         }
+
+      if (!tried.add(candidate)) continue
+      attempts++
+
       try {
-        conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-        val code = conn.responseCode
-        if (code !in 200..299) {
-          val err = readStreamSafe(conn.errorStream)
-          throw IllegalStateException("Planner error (HTTP $code): ${err.take(180)}")
+        val result = callGeminiJsonSingle(apiKey, candidate, payload)
+        if (!candidate.equals(cachedGeminiModel, ignoreCase = true)) {
+          cachedGeminiModel = candidate
+          Log.i(TAG, "Switched planner Gemini model to healthy fallback: $candidate")
         }
-        val body = readStreamSafe(conn.inputStream)
-        val root = JSONObject(body)
-        return root
-          .optJSONArray("candidates")
-          ?.optJSONObject(0)
-          ?.optJSONObject("content")
-          ?.optJSONArray("parts")
-          ?.optJSONObject(0)
-          ?.optString("text")
-          .orEmpty()
+        return result
+      } catch (e: CancellationException) {
+        throw e
       } catch (e: Exception) {
         lastError = e
-        val msg = e.message.orEmpty()
-        val missingModel = msg.contains("404") || msg.contains("not found", ignoreCase = true) || msg.contains("deprecated", ignoreCase = true)
-        if (missingModel) {
-          val fallbackModel = runCatching { discoverBestGeminiModel(apiKey) }.getOrNull()
-          if (!fallbackModel.isNullOrBlank() && fallbackModel != candidate) {
-            cachedGeminiModel = fallbackModel
-            return callGeminiJsonSingle(apiKey, fallbackModel, payload)
-          }
+        val statusCode = (e as? ProviderHttpException)?.statusCode
+        val shouldRetryOrFallback = isRetryableOrFallbackError(statusCode, e.message.orEmpty(), e)
+        Log.w(TAG, "Planner model $candidate failed (code=$statusCode): ${e.message}")
+        if (!shouldRetryOrFallback) {
+          throw e
         }
-        throw e
-      } finally {
-        conn.disconnect()
+        if (initialQueue.isNotEmpty() || !discoveredRefreshAttempted) {
+          delay(250L)
+        }
       }
     }
+
+    // One last brief retry on the primary cached model in case of a brief 503 spike across all flash-lite endpoints
+    if (lastError != null && isRetryableOrFallbackError((lastError as? ProviderHttpException)?.statusCode, lastError.message.orEmpty(), lastError)) {
+      delay(450L)
+      val retryResult = runCatching { callGeminiJsonSingle(apiKey, cachedGeminiModel, payload) }.getOrNull()
+      if (!retryResult.isNullOrBlank()) {
+        return retryResult
+      }
+    }
+
     throw lastError ?: IllegalStateException("Planner error.")
   }
 
@@ -533,8 +562,8 @@ class GeminiAssistantService {
       (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
         doOutput = true
-        connectTimeout = 10_000
-        readTimeout = 18_000
+        connectTimeout = 8_000
+        readTimeout = 14_000
         setRequestProperty("Content-Type", "application/json")
         setRequestProperty("x-goog-api-key", apiKey)
       }
@@ -543,23 +572,29 @@ class GeminiAssistantService {
       val code = conn.responseCode
       if (code !in 200..299) {
         val err = readStreamSafe(conn.errorStream)
-        throw IllegalStateException("Planner error (HTTP $code): ${err.take(180)}")
+        val cleanMsg = extractCleanApiErrorMessage(code, err, provider = "Planner")
+        throw ProviderHttpException(code, err, cleanMsg)
       }
       val body = readStreamSafe(conn.inputStream)
-      return JSONObject(body)
-        .optJSONArray("candidates")
-        ?.optJSONObject(0)
-        ?.optJSONObject("content")
-        ?.optJSONArray("parts")
-        ?.optJSONObject(0)
-        ?.optString("text")
-        .orEmpty()
+      val text =
+        JSONObject(body)
+          .optJSONArray("candidates")
+          ?.optJSONObject(0)
+          ?.optJSONObject("content")
+          ?.optJSONArray("parts")
+          ?.optJSONObject(0)
+          ?.optString("text")
+          .orEmpty()
+      if (text.isBlank()) {
+        throw IllegalStateException("Planner returned an empty plan for model $modelName.")
+      }
+      return text
     } finally {
       conn.disconnect()
     }
   }
 
-  private fun callOpenAiJson(
+  private suspend fun callOpenAiJson(
     apiKey: String,
     systemPrompt: String,
     prompt: String,
@@ -570,7 +605,7 @@ class GeminiAssistantService {
         prompt
       } else {
         val baos = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 70, baos)
         val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
         JSONArray().apply {
           put(JSONObject().put("type", "text").put("text", prompt))
@@ -592,32 +627,47 @@ class GeminiAssistantService {
             .put(JSONObject().put("role", "system").put("content", systemPrompt))
             .put(JSONObject().put("role", "user").put("content", userContent)),
         )
-    val conn =
-      (URL(OPENAI_CHAT_URL).openConnection() as HttpURLConnection).apply {
-        requestMethod = "POST"
-        doOutput = true
-        connectTimeout = 10_000
-        readTimeout = 18_000
-        setRequestProperty("Content-Type", "application/json")
-        setRequestProperty("Authorization", "Bearer $apiKey")
+    var lastError: Exception? = null
+    for (attempt in 0..1) {
+      val conn =
+        (URL(OPENAI_CHAT_URL).openConnection() as HttpURLConnection).apply {
+          requestMethod = "POST"
+          doOutput = true
+          connectTimeout = 8_000
+          readTimeout = 14_000
+          setRequestProperty("Content-Type", "application/json")
+          setRequestProperty("Authorization", "Bearer $apiKey")
+        }
+      try {
+        conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+          val err = readStreamSafe(conn.errorStream)
+          val cleanMsg = extractCleanApiErrorMessage(code, err, provider = "OpenAI planner")
+          throw ProviderHttpException(code, err, cleanMsg)
+        }
+        val body = readStreamSafe(conn.inputStream)
+        return JSONObject(body)
+          .optJSONArray("choices")
+          ?.optJSONObject(0)
+          ?.optJSONObject("message")
+          ?.optString("content")
+          .orEmpty()
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        lastError = e
+        val code = (e as? ProviderHttpException)?.statusCode
+        if (attempt == 0 && isRetryableOrFallbackError(code, e.message.orEmpty(), e)) {
+          delay(350L)
+          continue
+        }
+        throw e
+      } finally {
+        conn.disconnect()
       }
-    try {
-      conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-      val code = conn.responseCode
-      if (code !in 200..299) {
-        val err = readStreamSafe(conn.errorStream)
-        throw IllegalStateException("OpenAI planner error (HTTP $code): ${err.take(180)}")
-      }
-      val body = readStreamSafe(conn.inputStream)
-      return JSONObject(body)
-        .optJSONArray("choices")
-        ?.optJSONObject(0)
-        ?.optJSONObject("message")
-        ?.optString("content")
-        .orEmpty()
-    } finally {
-      conn.disconnect()
     }
+    throw lastError ?: IllegalStateException("OpenAI planner error.")
   }
 
   private suspend fun streamWithAutoProvider(
@@ -646,25 +696,26 @@ class GeminiAssistantService {
         bitmap = bitmap,
         collector = collector,
       )
+    } catch (e: CancellationException) {
+      throw e
     } catch (e: Exception) {
-      val msg = e.message.orEmpty()
-      val modelDeprecatedOrMissing =
-        msg.contains("no longer available", ignoreCase = true) ||
-          msg.contains("not found", ignoreCase = true) ||
-          msg.contains("not supported", ignoreCase = true) ||
-          msg.contains("deprecated", ignoreCase = true) ||
-          msg.contains("HTTP 404") ||
-          msg.contains("HTTP 400")
-      if (!modelDeprecatedOrMissing) throw e
+      val code = (e as? ProviderHttpException)?.statusCode
+      val shouldFallback = isRetryableOrFallbackError(code, e.message.orEmpty(), e)
+      if (!shouldFallback) throw e
 
+      val basePool =
+        discoveredGeminiModelsCache.ifEmpty {
+          runCatching { discoverCandidateGeminiModels(apiKey) }.getOrDefault(DEFAULT_FALLBACK_GEMINI_MODELS)
+        }
       val candidates =
-        discoverCandidateGeminiModels(apiKey)
+        (basePool + DEFAULT_FALLBACK_GEMINI_MODELS)
+          .distinct()
           .filterNot { it.equals(cachedGeminiModel, ignoreCase = true) }
-          .take(3)
+          .take(4)
       var lastError: Exception = e
       for (candidate in candidates) {
         try {
-          cachedGeminiModel = candidate
+          delay(220L)
           streamWithGeminiRestKey(
             apiKey = apiKey,
             modelName = candidate,
@@ -673,7 +724,10 @@ class GeminiAssistantService {
             bitmap = bitmap,
             collector = collector,
           )
+          cachedGeminiModel = candidate
           return
+        } catch (ce: CancellationException) {
+          throw ce
         } catch (candidateErr: Exception) {
           lastError = candidateErr
           Log.w(TAG, "Model candidate $candidate failed: ${candidateErr.message}")
@@ -745,13 +799,8 @@ class GeminiAssistantService {
         val code = conn.responseCode
         if (code !in 200..299) {
           val errBody = readStreamSafe(conn.errorStream)
-          val msg =
-            runCatching {
-              JSONObject(errBody).optJSONObject("error")?.optString("message")
-            }.getOrNull().orEmpty()
-          throw IllegalStateException(
-            msg.ifBlank { "Google AI Studio returned HTTP $code" },
-          )
+          val msg = extractCleanApiErrorMessage(code, errBody, provider = "Google AI Studio")
+          throw ProviderHttpException(code, errBody, msg)
         }
 
         val accumulated = StringBuilder()
@@ -837,11 +886,8 @@ class GeminiAssistantService {
         val code = conn.responseCode
         if (code !in 200..299) {
           val errBody = readStreamSafe(conn.errorStream)
-          val msg =
-            runCatching {
-              JSONObject(errBody).optJSONObject("error")?.optString("message")
-            }.getOrNull().orEmpty()
-          throw IllegalStateException(msg.ifBlank { "OpenAI returned HTTP $code" })
+          val msg = extractCleanApiErrorMessage(code, errBody, provider = "OpenAI")
+          throw ProviderHttpException(code, errBody, msg)
         }
 
         val accumulated = StringBuilder()
@@ -876,5 +922,95 @@ class GeminiAssistantService {
     return runCatching {
       BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
     }.getOrDefault("")
+  }
+
+  companion object {
+    internal val DEFAULT_FALLBACK_GEMINI_MODELS =
+      listOf(
+        "gemini-3.5-flash-lite",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.0-flash",
+        "gemini-2.0-flash",
+      )
+
+    internal fun extractCleanApiErrorMessage(
+      statusCode: Int,
+      rawBody: String,
+      provider: String = "Gemini",
+    ): String {
+      val jsonMsg =
+        runCatching {
+          JSONObject(rawBody).optJSONObject("error")?.optString("message")
+        }.getOrNull()
+          ?.replace(Regex("\\s+"), " ")
+          ?.trim()
+          .orEmpty()
+
+      val regexMsg =
+        if (jsonMsg.isNotEmpty()) {
+          jsonMsg
+        } else {
+          Regex(""""message"\s*:\s*"((?:[^"\\]|\\.)+)"""")
+            .find(rawBody)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.replace("\\\"", "\"")
+            ?.replace("\\n", " ")
+            ?.replace(Regex("\\s+"), " ")
+            ?.trim()
+            .orEmpty()
+        }
+
+      if (regexMsg.isNotEmpty()) {
+        return "$provider (HTTP $statusCode): ${regexMsg.take(180)}"
+      }
+
+      val sanitized =
+        rawBody
+          .replace("{", " ")
+          .replace("}", " ")
+          .replace("\"", " ")
+          .replace(Regex("\\s+"), " ")
+          .trim()
+
+      return when {
+        statusCode == 503 -> "$provider servers are temporarily overloaded (HTTP 503). Please try again."
+        statusCode == 429 -> "$provider rate limit reached (HTTP 429). Please wait a few seconds."
+        sanitized.isBlank() || sanitized.equals("error", ignoreCase = true) || sanitized.equals("error :", ignoreCase = true) ->
+          "$provider returned HTTP $statusCode."
+        else -> "$provider (HTTP $statusCode): ${sanitized.take(160)}"
+      }
+    }
+
+    internal fun isRetryableOrFallbackError(
+      statusCode: Int?,
+      errorMessage: String,
+      error: Throwable? = null,
+    ): Boolean {
+      if (statusCode != null && statusCode in setOf(400, 404, 429, 500, 502, 503, 504)) {
+        return true
+      }
+      if (error is java.io.IOException) return true
+      val msg = errorMessage.lowercase()
+      return msg.contains("http 503") ||
+        msg.contains("http 429") ||
+        msg.contains("http 500") ||
+        msg.contains("http 502") ||
+        msg.contains("http 504") ||
+        msg.contains("http 404") ||
+        msg.contains("http 400") ||
+        msg.contains("unavailable") ||
+        msg.contains("overloaded") ||
+        msg.contains("high demand") ||
+        msg.contains("resource_exhausted") ||
+        msg.contains("rate limit") ||
+        msg.contains("no longer available") ||
+        msg.contains("not found") ||
+        msg.contains("not supported") ||
+        msg.contains("deprecated") ||
+        msg.contains("timed out")
+    }
   }
 }
